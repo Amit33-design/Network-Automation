@@ -178,6 +178,37 @@
   .history .hint { margin: 0; }
   .empty { padding: 56px 16px; text-align: center; color: var(--muted); background: var(--surface); border: 1px dashed var(--line); border-radius: var(--r-lg); }
 
+  /* ===== Photo viewer ===== */
+  #viewer { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0;
+    background: #0e1310; color: #fff; box-shadow: none; }
+  #viewer::backdrop { background: #0e1310; }
+  #viewer .vHead { display: flex; align-items: center; gap: 10px; padding: 10px 14px; padding-top: max(10px, env(safe-area-inset-top)); }
+  #viewer .vTitle { flex: 1; min-width: 0; }
+  #viewer .vTitle b { display: block; font-size: .98rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #viewer .vTitle span { font-size: .82rem; color: #b9c4bc; }
+  #viewer .vBtn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 42px; min-height: 42px;
+    padding: 0 10px; border: 1px solid rgba(255,255,255,.18); border-radius: var(--r-sm); background: rgba(255,255,255,.06);
+    color: #fff; font: 500 .88rem var(--font); cursor: pointer; text-decoration: none; }
+  #viewer .vBtn:hover { background: rgba(255,255,255,.14); }
+  #viewer .vStage { position: relative; flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; padding: 0 56px; touch-action: pan-y; }
+  #viewer .vStage img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;
+    border-radius: 4px; user-select: none; -webkit-user-drag: none; }
+  #viewer .vHead, #viewer .vCap { flex: none; }
+  #viewer .vNav { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 44px; border-radius: 50%;
+    border: 0; background: rgba(255,255,255,.12); color: #fff; cursor: pointer; display: grid; place-items: center; }
+  #viewer .vNav:hover { background: rgba(255,255,255,.22); }
+  #viewer .vNav[disabled] { opacity: .25; cursor: default; }
+  #viewer .vPrev { left: 8px; } #viewer .vNext { right: 8px; }
+  #viewer .vCap { padding: 12px 16px; padding-bottom: max(14px, env(safe-area-inset-bottom)); text-align: center; color: #dfe7e1; font-size: .92rem; min-height: 48px; }
+  #viewer .vCap b { color: #fff; }
+  @media (max-width: 860px) { #viewer .vStage { padding: 0 6px; } #viewer .vNav { width: 40px; height: 40px; background: rgba(0,0,0,.35); } }
+
+  .land.flash { animation: flash 2.4s ease-out; }
+  @keyframes flash { 0%, 35% { box-shadow: 0 0 0 3px var(--brand), var(--sh-2); } 100% { box-shadow: var(--sh-2); } }
+  .land { scroll-margin-top: 16px; }
+  @media (max-width: 860px) { .land { scroll-margin-top: 70px; } }
+
   /* ===== Toast ===== */
   #notice { position: fixed; z-index: 60; right: 24px; bottom: 24px; display: grid; gap: 8px; max-width: min(420px, calc(100vw - 32px)); pointer-events: none; }
   .banner { pointer-events: auto; display: flex; gap: 10px; align-items: flex-start; background: #1f2a23; color: #fff;
@@ -334,6 +365,11 @@
   <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16 10"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
   <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M17 20V4M13.5 7.5 17 4l3.5 3.5"/></symbol>
 </svg>
 <header class="topbar">
@@ -496,6 +532,21 @@
       <button class="btn primary" id="saveBtn" type="submit">Save</button>
     </div>
   </form>
+</dialog>
+
+<!-- Photo viewer -->
+<dialog id="viewer" aria-label="Photo viewer">
+  <div class="vHead">
+    <div class="vTitle"><b id="vLand"></b><span id="vCount"></span></div>
+    <a class="vBtn" id="vOpen" target="_blank" rel="noopener" title="Open the original photo"><svg class="ic"><use href="#i-external"/></svg><span>Original</span></a>
+    <button class="vBtn" id="vClose" type="button" aria-label="Close photo viewer"><svg class="ic"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="vStage" id="vStage">
+    <button class="vNav vPrev" id="vPrev" type="button" aria-label="Previous photo"><svg class="ic"><use href="#i-left"/></svg></button>
+    <img id="vImg" alt="">
+    <button class="vNav vNext" id="vNext" type="button" aria-label="Next photo"><svg class="ic"><use href="#i-right"/></svg></button>
+  </div>
+  <div class="vCap" id="vCap" aria-live="polite"></div>
 </dialog>
 
 <!-- History note -->
@@ -888,14 +939,15 @@ function landPanel(l) {
   const photos = sortPhotos(l.photos);
   const gallery = el("div", { className: "gallery" });
   if (photos.length) {
-    photos.forEach((p) => {
+    photos.forEach((p, i) => {
       const w = photoWhen(p);
       const cap = el("figcaption", {});
       if (w) cap.append(el("b", { textContent: fmtDate(w.iso) }), w.label === "Taken" ? "" : ` (${w.label.toLowerCase()})`);
       if (hasNum(p.lat)) cap.append(" · ", icon("pin", "sm"));
       if (p.caption) cap.append(el("br"), p.caption);
-      gallery.append(el("figure", {}, el("a", { href: photoSrc(p), target: "_blank", rel: "noopener", title: "Open full photo" },
-        photoImg(p, p.caption || l.name)), cap));
+      const link = el("a", { href: photoSrc(p), title: "View photo" }, photoImg(p, p.caption || l.name));
+      link.onclick = (e) => { e.preventDefault(); openViewer(l, photos, i); };
+      gallery.append(el("figure", {}, link, cap));
     });
   } else {
     const add = el("button", { className: "btn small", type: "button" }, icon("camera", "sm"), "Add photos");
@@ -969,14 +1021,93 @@ function landPanel(l) {
   edit.onclick = () => openForm(l);
   const note = el("button", { className: "btn small", type: "button" }, icon("clock", "sm"), "+ History");
   note.onclick = () => openHistory(l);
-  return el("article", { className: "land" },
+  const share = el("button", { className: "btn small", type: "button", title: "Share a link to this land" }, icon("share", "sm"), "Share");
+  share.onclick = () => shareLand(l);
+  return el("article", { className: "land", id: "land-" + l.id },
     el("div", { className: "land-head" },
       el("div", {}, el("div", { className: "tags" }, ...tags(l)), el("h2", { textContent: l.name }),
         ...(sub ? [el("p", { className: "sub2", textContent: sub })] : [])),
-      el("div", { className: "rowBtns" }, note, edit)),
+      el("div", { className: "rowBtns" }, share, note, edit)),
     el("div", { className: "land-body" }, gallery, right),
     foot);
 }
+// ---- Photo viewer (swipe / arrow keys) ----------------------------------------
+const viewer = { land: null, photos: [], i: 0 };
+function openViewer(l, photos, i) {
+  Object.assign(viewer, { land: l, photos, i });
+  showPhoto();
+  $("viewer").showModal();
+}
+function showPhoto() {
+  const { land, photos, i } = viewer, p = photos[i], w = photoWhen(p);
+  const img = $("vImg");
+  img.onerror = () => { img.onerror = null; img.src = placeholder("Photo not found"); };
+  img.src = photoSrc(p);
+  img.alt = p.caption || land.name;
+  $("vLand").textContent = land.name;
+  $("vCount").textContent = `Photo ${i + 1} of ${photos.length}`;
+  $("vOpen").href = photoSrc(p);
+  const cap = $("vCap");
+  cap.replaceChildren();
+  if (w) cap.append(el("b", { textContent: `${w.label} ${fmtDate(w.iso)}` }));
+  if (hasNum(p.lat)) cap.append(" · ", el("a", { href: `https://www.google.com/maps?q=${p.lat},${p.lng}`, target: "_blank",
+    rel: "noopener", textContent: "where it was taken", style: "color:#9fd8b2" }));
+  if (p.caption) cap.append(el("br"), p.caption);
+  $("vPrev").disabled = i === 0;
+  $("vNext").disabled = i === photos.length - 1;
+  $("vPrev").hidden = $("vNext").hidden = photos.length < 2;
+}
+function stepPhoto(d) {
+  const j = viewer.i + d;
+  if (j >= 0 && j < viewer.photos.length) { viewer.i = j; showPhoto(); }
+}
+$("vPrev").onclick = () => stepPhoto(-1);
+$("vNext").onclick = () => stepPhoto(1);
+$("vClose").onclick = () => $("viewer").close();
+$("viewer").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") stepPhoto(-1);
+  if (e.key === "ArrowRight") stepPhoto(1);
+});
+(() => {
+  let x0 = null;
+  const st = $("vStage");
+  st.addEventListener("touchstart", (e) => { x0 = e.touches[0].clientX; }, { passive: true });
+  st.addEventListener("touchend", (e) => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0; x0 = null;
+    if (Math.abs(dx) > 50) stepPhoto(dx < 0 ? 1 : -1);
+  });
+  // Tap on the dark area around the photo closes the viewer.
+  st.addEventListener("click", (e) => { if (e.target === st) $("viewer").close(); });
+})();
+
+// ---- Share a link to one land -------------------------------------------------
+function landUrl(l) { return location.href.replace(/#.*$/, "") + "#land-" + l.id; }
+async function shareLand(l) {
+  const url = landUrl(l);
+  if (navigator.share && isPhone()) {
+    try { await navigator.share({ title: l.name, text: `${l.name} — ${l.location}`, url }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  try { await navigator.clipboard.writeText(url); notice("Link copied. Paste it in WhatsApp or a message to open this land directly."); }
+  catch { prompt("Copy this link:", url); }
+}
+// Opening a shared link: show that land, scrolled into view and highlighted.
+function openFromHash() {
+  const m = /^#land-(.+)$/.exec(decodeURIComponent(location.hash));
+  if (!m || !DATA.lands.some((l) => l.id === m[1])) return;
+  const land = DATA.lands.find((l) => l.id === m[1]);
+  if (state.view !== "list" || !matches(land)) {
+    Object.assign(state, { view: "list", loc: "All", type: "All", q: "" });
+    $("q").value = "";
+    render();
+  }
+  const art = document.getElementById("land-" + m[1]);
+  if (!art) return;
+  art.scrollIntoView({ block: "start" });
+  art.classList.remove("flash"); void art.offsetWidth; art.classList.add("flash");
+}
+window.addEventListener("hashchange", openFromHash);
+
 function render() {
   if (state.loc !== "All" && !allLocations().includes(state.loc)) state.loc = "All";
   optionRows("locRows", "loc", allLocations());
@@ -1595,7 +1726,7 @@ $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.target.bl
 async function load() {
   try {
     // When connected, read straight from GitHub so a fresh save shows up at once.
-    if (getToken()) { try { DATA = (await readData()).data; render(); return; } catch {} }
+    if (getToken()) { try { DATA = (await readData()).data; render(); openFromHash(); return; } catch {} }
     const res = await fetch(DATA_FILE + "?t=" + Date.now());
     if (!res.ok) throw new Error(res.status);
     DATA = await res.json();
@@ -1603,6 +1734,7 @@ async function load() {
     notice("Could not load the land list. Check your internet connection and reload.");
   }
   render();
+  openFromHash();
 }
 load();
 </script>
