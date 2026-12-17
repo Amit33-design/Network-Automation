@@ -209,6 +209,48 @@
   .land { scroll-margin-top: 16px; }
   @media (max-width: 860px) { .land { scroll-margin-top: 70px; } }
 
+  /* ===== Offline banner ===== */
+  .offline { display: none; align-items: center; gap: 10px; margin: 0 0 14px; padding: 10px 14px; border-radius: var(--r);
+    background: #eef2f7; border: 1px solid #d3dce8; color: #2c4058; font-size: .9rem; }
+  body.isOffline .offline { display: flex; }
+
+  /* ===== Print / PDF ===== */
+  @media print {
+    @page { margin: 14mm; }
+    body { background: #fff; font-size: 11pt; }
+    aside, .topbar, .fab, .scrim, #notice, .rowBtns, .noPhoto .btn, .history .del, .mapFrame, .activeFilters, .offline,
+      dialog, .converter, #landMap, .stats .meter { display: none !important; }
+    .layout { display: block; }
+    main { padding: 0; max-width: none; }
+    .stats { grid-template-columns: repeat(4, 1fr); }
+    .land, .stat, .tableWrap { box-shadow: none; break-inside: avoid; border-color: #ccc; }
+    .land { margin-bottom: 10mm; }
+    .land-body, .land-foot { grid-template-columns: 2fr 3fr; }
+    .gallery { grid-template-columns: repeat(4, 1fr); }
+    .gallery img { border: 1px solid #ddd; }
+    a { color: inherit; text-decoration: none; }
+    .printOnly { display: block !important; }
+    /* A4 is narrow enough to trigger the phone layout; force a compact two-column page instead. */
+    .stats { grid-template-columns: repeat(4, 1fr) !important; gap: 6px !important; }
+    .land-head { flex-direction: row !important; padding: 8px 12px !important; }
+    .land-body, .land-foot { grid-template-columns: 2fr 3fr !important; gap: 12px !important; padding: 8px 12px !important; }
+    .gallery { grid-template-columns: repeat(3, 1fr) !important; gap: 4px !important; }
+    .gallery img { aspect-ratio: 4 / 3 !important; }
+    .gallery > :first-child img { aspect-ratio: 4 / 3 !important; max-height: 48mm; }
+    .gallery figure:nth-child(n+5) { display: none; }
+    .noPhoto { padding: 8px !important; font-size: 9pt; }
+    .noPhoto .ic { display: none; }
+    table.details, table.details tbody, table.details tr { display: table-row-group; }
+    table.details { display: table !important; } table.details tr { display: table-row !important; }
+    table.details th, table.details td { display: table-cell !important; padding: 2px 6px 2px 0 !important; font-size: 9.5pt; }
+    .detailGroup { margin-bottom: 6px; }
+    .history .hint { display: none; }
+    .land { margin-bottom: 6mm; border-radius: 6px; break-inside: auto !important; }
+    .land-head, .gallery, .detailGroup, .land-foot > * { break-inside: avoid; }
+    .land-head { break-after: avoid; }
+  }
+  .printOnly { display: none; }
+
   /* ===== Toast ===== */
   #notice { position: fixed; z-index: 60; right: 24px; bottom: 24px; display: grid; gap: 8px; max-width: min(420px, calc(100vw - 32px)); pointer-events: none; }
   .banner { pointer-events: auto; display: flex; gap: 10px; align-items: flex-start; background: #1f2a23; color: #fff;
@@ -370,6 +412,8 @@
   <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="7" y="14" width="10" height="7"/></symbol>
+  <symbol id="i-cloudoff" viewBox="0 0 24 24"><path d="M3 3l18 18M8 7a5 5 0 0 1 9.6 1.8A4 4 0 0 1 20 16M17 18H7a4 4 0 0 1-1.5-7.7"/></symbol>
   <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M17 20V4M13.5 7.5 17 4l3.5 3.5"/></symbol>
 </svg>
 <header class="topbar">
@@ -409,6 +453,7 @@
     <div class="sideFoot">
       <button class="btn primary block" id="addBtn" type="button"><svg class="ic"><use href="#i-plus"/></svg>Add land</button>
       <button class="btn block" id="connectBtn" type="button"><span class="live"></span><span class="txt">Connect to edit</span></button>
+      <button class="btn small block" id="printBtn" type="button" title="Print, or choose “Save as PDF” in the print window"><svg class="ic sm"><use href="#i-print"/></svg>Print / save PDF</button>
       <div class="row2">
         <button class="btn small" id="csvBtn" type="button" title="Download all records as a spreadsheet"><svg class="ic sm"><use href="#i-download"/></svg>Excel</button>
         <button class="btn small" id="jsonBtn" type="button" title="Download a full backup file"><svg class="ic sm"><use href="#i-download"/></svg>Backup</button>
@@ -417,6 +462,8 @@
   </aside>
 
   <main>
+    <div class="offline" role="status"><svg class="ic"><use href="#i-cloudoff"/></svg><span>You are offline — showing the copy saved on this device. You can look at everything; saving changes works again when you are back online.</span></div>
+    <p class="printOnly hint" id="printStamp"></p>
     <div class="pageHead"><div><h1 id="pageTitle">All land</h1><p id="pageSub"></p></div></div>
     <div class="stats" id="stats"></div>
     <div class="activeFilters" id="activeFilters"></div>
@@ -1473,6 +1520,7 @@ function openForm(land) {
   setMsg("");
   renderThumbs();
   $("formDlg").showModal();
+  formSnapshot = formState();
 }
 function photoMetaText(m) {
   const parts = [];
@@ -1554,9 +1602,11 @@ $("hereBtn").onclick = async () => {
   finally { btn.disabled = false; btn.innerHTML = label; }
 };
 
+const OFFLINE_MSG = "You are offline. Your changes are still here — tap Save again when you have a signal.";
 $("landForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
+  if (!navigator.onLine) { setMsg(OFFLINE_MSG, true); return; }
   const values = Object.fromEntries(FIELDS.map((k) => [k, f[k].value.trim()]));
   if (!values.name || !values.location || !values.type) {
     setMsg("Please fill in name, city / place and land type.", true);
@@ -1632,6 +1682,7 @@ $("histForm").addEventListener("submit", async (e) => {
   const f = e.target, m = $("histMsg");
   const entry = { date: f.date.value, text: f.text.value.trim(), addedAt: new Date().toISOString() };
   if (!entry.date || !entry.text) { m.textContent = "Please enter a date and what happened."; m.className = "msg err"; return; }
+  if (!navigator.onLine) { m.textContent = OFFLINE_MSG; m.className = "msg err"; return; }
   const btn = f.querySelector("button[type=submit]");
   btn.disabled = true; m.textContent = "Saving…"; m.className = "msg";
   try {
@@ -1659,6 +1710,7 @@ async function removeHistory(l, h) {
 }
 
 $("deleteBtn").onclick = async () => {
+  if (!navigator.onLine) { setMsg("You are offline. Deleting needs a signal.", true); return; }
   if (!editing || !confirm(`Delete “${editing.name}” from the register? This cannot be undone here.`)) return;
   const id = editing.id, name = editing.name;
   const btns = $("landForm").querySelectorAll("button");
@@ -1710,7 +1762,50 @@ $("tokenForm").addEventListener("submit", async (e) => {
 $("disconnectBtn").onclick = () => { setToken(""); $("tokenDlg").close(); render(); notice("This device is disconnected."); };
 
 // ---- Wiring ---------------------------------------------------------------
-document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => b.closest("dialog").close()));
+document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => {
+  const d = b.closest("dialog");
+  if (d.id === "formDlg" && !confirmDiscard()) return;
+  d.close();
+}));
+// Escape and the phone's Back button send "cancel" to an open dialog.
+$("formDlg").addEventListener("cancel", (e) => { if (!confirmDiscard()) e.preventDefault(); });
+
+// ---- Unsaved changes ------------------------------------------------------------
+let formSnapshot = "";
+function formState() {
+  const f = $("landForm");
+  return JSON.stringify([...FIELDS.map((k) => f[k].value), f.coords.value, keptPhotos.map((p) => [p.file, p.caption || ""]), newFiles.length]);
+}
+function confirmDiscard() {
+  if (!$("formDlg").open || formState() === formSnapshot) return true;
+  return confirm("You have unsaved changes. Close without saving?");
+}
+
+// ---- Offline ----------------------------------------------------------------------
+function setOffline() { document.body.classList.toggle("isOffline", !navigator.onLine); }
+addEventListener("online", () => { setOffline(); notice("Back online."); load(); });
+addEventListener("offline", setOffline);
+setOffline();
+if ("serviceWorker" in navigator && isSecureContext) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+
+// ---- Print ------------------------------------------------------------------------
+$("printBtn").onclick = async () => {
+  closeMenu();
+  $("printStamp").textContent = `Family Land Register — printed ${new Date().toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric" })}`;
+  // Photos load only when scrolled to; load them all first so none print blank.
+  const btn = $("printBtn"), label = btn.innerHTML;
+  btn.disabled = true; btn.textContent = "Preparing photos…";
+  const imgs = [...document.querySelectorAll("#list img")];
+  imgs.forEach((i) => (i.loading = "eager"));
+  await Promise.race([
+    Promise.all(imgs.map((i) => (i.complete ? null : new Promise((r) => { i.addEventListener("load", r, { once: true }); i.addEventListener("error", r, { once: true }); })))),
+    new Promise((r) => setTimeout(r, 8000)),
+  ]);
+  btn.disabled = false; btn.innerHTML = label;
+  print();
+};
 $("addBtn").onclick = () => { closeMenu(); openForm(null); };
 $("fab").onclick = () => openForm(null);
 $("menuBtn").onclick = openMenu;

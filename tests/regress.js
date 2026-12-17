@@ -105,6 +105,7 @@ const server = http.createServer((q, r) => {
     await p.setInputFiles(f + '[name=photos]', path.join(FX, 'gps_photo.heic'));
     await p.waitForFunction((k) => document.querySelectorAll('#thumbs figure').length === k + 1, k, { timeout: 60000 });
     ok(/Taken 15 Nov 2026/.test(await p.locator('#thumbs figure').last().locator('small').innerText()), 'HEIC converted with date');
+    p.once('dialog', (d) => d.accept());   // a photo was added, so closing asks to discard it
     await p.click('#formDlg [data-close]');
   }
 
@@ -156,6 +157,46 @@ const server = http.createServer((q, r) => {
     }, { x: box.x, y: box.y + box.height / 2 });
     ok(/Photo 2 of/.test(await mp.textContent('#vCount')), 'phone: swipe to next photo');
   }
+
+  // --- unsaved changes guard
+  await fc.getByRole('button', { name: 'Edit / add photos' }).click();
+  await p.fill('#landForm [name=crop]', 'Maize');
+  let asked = '';
+  p.once('dialog', (d) => { asked = d.message(); d.dismiss(); });
+  await p.click('#formDlg [data-close]');
+  ok(/unsaved changes/.test(asked) && await p.locator('#formDlg').isVisible(), 'Cancel with changes asks first and stays open');
+  p.once('dialog', (d) => d.accept());
+  await p.keyboard.press('Escape');
+  ok(!(await p.locator('#formDlg').isVisible()), 'confirming discards and closes');
+  await fc.getByRole('button', { name: 'Edit / add photos' }).click();
+  await p.click('#formDlg [data-close]');
+  ok(!(await p.locator('#formDlg').isVisible()), 'Cancel without changes closes at once');
+
+  // --- offline: saved copy, banner, saving blocked
+  await p.waitForFunction(() => navigator.serviceWorker && navigator.serviceWorker.controller, null, { timeout: 15000 }).catch(() => {});
+  const swReady = await p.evaluate(() => !!(navigator.serviceWorker && navigator.serviceWorker.controller));
+  ok(swReady, 'offline helper installed');
+  await ctx.setOffline(true);
+  await p.reload(); await p.waitForSelector('.land', { timeout: 15000 });
+  ok(await p.locator('.land').count() === total, 'offline: land list still opens from the saved copy');
+  ok(await p.locator('.offline').isVisible(), 'offline: banner shown');
+  await fc.getByRole('button', { name: 'Edit / add photos' }).click();
+  await p.fill('#landForm [name=crop]', 'Maize'); await p.click('#saveBtn');
+  ok(/offline/i.test(await p.textContent('#formMsg')) && await p.locator('#formDlg').isVisible(), 'offline: save explains and keeps the form');
+  p.once('dialog', (d) => d.accept()); await p.keyboard.press('Escape');
+  await ctx.setOffline(false);
+  await p.waitForFunction(() => !document.body.classList.contains('isOffline'));
+  ok(true, 'back online: banner clears');
+
+  // --- print button loads every photo before printing
+  await p.evaluate(() => { window.__printed = 0; window.print = () => { window.__printed = document.querySelectorAll('#list img[loading=lazy]').length === 0 ? 1 : -1; }; });
+  await p.click('#printBtn');
+  await p.waitForFunction(() => window.__printed !== 0, null, { timeout: 15000 });
+  ok(await p.evaluate(() => window.__printed) === 1, 'Print loads all photos first');
+  // --- print layout hides controls
+  await p.emulateMedia({ media: 'print' });
+  ok(!(await p.locator('aside').isVisible()) && !(await p.locator('.rowBtns').first().isVisible()), 'print: menus and buttons hidden');
+  await p.emulateMedia({ media: 'screen' });
 
   ok(errs.length === 0, 'no page errors' + (errs.length ? ': ' + errs.slice(0, 3).join(' | ') : ''));
   console.log(`\n${fails ? fails + ' FAILED' : 'ALL PASSED'} · simulated GitHub writes: ${writes.length}`);
