@@ -186,6 +186,21 @@ const server = http.createServer((q, r) => {
   await p.click('#formDlg [data-close]');
   ok(!(await p.locator('#formDlg').isVisible()), 'Cancel without changes closes at once');
 
+  // --- drafts survive a reload
+  await fc.getByRole('button', { name: 'Edit / add photos' }).click();
+  await p.fill('#landForm [name=crop]', 'Draft crop text');
+  await p.waitForTimeout(700);
+  await p.reload(); await p.waitForSelector('.land');
+  await card(first.name.slice(0, 12)).getByRole('button', { name: 'Edit / add photos' }).click();
+  ok(await p.locator('#draftBar').isVisible(), 'draft offered after reload');
+  await p.click('#draftRestore');
+  ok((await p.inputValue('#landForm [name=crop]')) === 'Draft crop text', 'draft restored into the form');
+  await p.click('#saveBtn'); await p.waitForSelector('#formDlg:not([open])', { state: 'attached' });
+  ok(data().lands.find((l) => l.id === first.id).crop === 'Draft crop text', 'restored draft saves');
+  await card(first.name.slice(0, 12)).getByRole('button', { name: 'Edit / add photos' }).click();
+  ok(!(await p.locator('#draftBar').isVisible()), 'draft cleared after saving');
+  await p.click('#formDlg [data-close]');
+
   // --- offline: saved copy, banner, saving blocked
   await p.waitForFunction(() => navigator.serviceWorker && navigator.serviceWorker.controller, null, { timeout: 15000 }).catch(() => {});
   const swReady = await p.evaluate(() => !!(navigator.serviceWorker && navigator.serviceWorker.controller));
