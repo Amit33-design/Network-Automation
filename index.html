@@ -100,6 +100,7 @@
   .pageHead h1 { margin: 0; font-size: 1.55rem; letter-spacing: -.02em; line-height: 1.2; }
   .pageHead p { margin: 4px 0 0; color: var(--muted); font-size: .93rem; }
   .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0 0 20px; }
+  .stats[hidden] { display: none; }
   .stat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; box-shadow: var(--sh-1); }
   .stat span { display: block; font-size: .76rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
   .stat b { display: block; font-size: 1.2rem; line-height: 1.3; letter-spacing: -.01em; margin-top: 2px; font-variant-numeric: tabular-nums; }
@@ -208,6 +209,31 @@
   @keyframes flash { 0%, 35% { box-shadow: 0 0 0 3px var(--brand), var(--sh-2); } 100% { box-shadow: var(--sh-2); } }
   .land { scroll-margin-top: 16px; }
   @media (max-width: 860px) { .land { scroll-margin-top: 70px; } }
+
+  /* ===== Table view ===== */
+  table.landT { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  table.landT th, table.landT td { padding: 9px 12px; text-align: left; border-top: 1px solid var(--line-2); white-space: nowrap; vertical-align: middle; }
+  table.landT thead th { position: sticky; top: 0; z-index: 1; border-top: 0; background: var(--surface-2); border-bottom: 1px solid var(--line);
+    font-size: .74rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); padding: 0; }
+  table.landT thead button { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 4px; width: 100%; padding: 10px 12px; cursor: pointer; }
+  table.landT thead button:hover { color: var(--ink); }
+  table.landT thead button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+  table.landT thead th.num button { justify-content: flex-end; }
+  table.landT thead .arrow { font-size: .9em; color: var(--brand); }
+  table.landT td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.landT td.name { white-space: normal; min-width: 180px; font-weight: 600; }
+  table.landT .cityLine { font-size: .8rem; color: var(--muted); margin-top: 3px; }
+  table.landT td.name a { color: var(--ink); text-decoration: none; }
+  table.landT td.name a:hover { color: var(--brand); text-decoration: underline; }
+  table.landT tbody tr { cursor: pointer; }
+  table.landT tbody tr:hover td { background: #fafbf9; }
+  table.landT .thumb { width: 40px; height: 30px; border-radius: 4px; object-fit: cover; display: block; background: var(--line-2); }
+  table.landT .yes { color: var(--brand); font-weight: 600; } table.landT .no { color: #a3aba1; }
+  .pct { display: inline-flex; align-items: center; gap: 8px; }
+  .pct .meter { width: 60px; margin: 0; }
+  table.landT tfoot td { font-weight: 700; background: var(--brand-50); border-top: 1px solid var(--line); }
+  @media (max-width: 1320px) { table.landT .hideMd { display: none; } }
+  @media (max-width: 860px) { table.landT .hideSm { display: none; } table.landT td.name { min-width: 150px; } }
 
   /* ===== Offline banner ===== */
   .offline { display: none; align-items: center; gap: 10px; margin: 0 0 14px; padding: 10px 14px; border-radius: var(--r);
@@ -414,6 +440,7 @@
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
   <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="7" y="14" width="10" height="7"/></symbol>
   <symbol id="i-cloudoff" viewBox="0 0 24 24"><path d="M3 3l18 18M8 7a5 5 0 0 1 9.6 1.8A4 4 0 0 1 20 16M17 18H7a4 4 0 0 1-1.5-7.7"/></symbol>
+  <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M3 15h18M9 9.5V20"/></symbol>
   <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M17 20V4M13.5 7.5 17 4l3.5 3.5"/></symbol>
 </svg>
 <header class="topbar">
@@ -1168,7 +1195,8 @@ function render() {
   renderHeader(list);
   if (state.view !== "list") {
     $("count").textContent = "";
-    const view = state.view === "calc" ? calcView(list) : state.view === "map" ? mapView(list) : gapsView(list);
+    const view = state.view === "calc" ? calcView(list) : state.view === "map" ? mapView(list)
+      : state.view === "table" ? tableView(list) : gapsView(list);
     $("list").replaceChildren(view);
     if (state.view === "map") drawMap(list);
     return;
@@ -1192,7 +1220,7 @@ function sortLands(list) {
 
 // Page title for the current view and filters, plus summary figures.
 function renderHeader(list) {
-  const titles = { list: "Land list", calc: "Land calculation", map: "Map", gaps: "Missing information" };
+  const titles = { list: "Land list", table: "Table", calc: "Land calculation", map: "Map", gaps: "Missing information" };
   const scope = [state.loc !== "All" ? state.loc : "", state.type !== "All" ? state.type : ""].filter(Boolean).join(" · ");
   $("pageTitle").textContent = titles[state.view];
   $("pageSub").textContent = (scope || "All cities and land types") + (state.q ? ` · matching “${state.q}”` : "");
@@ -1218,7 +1246,7 @@ function renderHeader(list) {
 
 function renderViewRows() {
   const gapCount = DATA.lands.filter((l) => gapsOf(l).length).length;
-  $("viewRows").replaceChildren(...[["list", "Land list", "list"], ["calc", "Land calculation", "calc"], ["map", "Map", "map"],
+  $("viewRows").replaceChildren(...[["list", "Land list", "list"], ["table", "Table", "table"], ["calc", "Land calculation", "calc"], ["map", "Map", "map"],
     ["gaps", "Missing info", "alert", gapCount]].map(([v, label, ic, n]) => {
     const b = el("button", { className: "opt", type: "button" }, icon(ic), el("span", { className: "lbl", textContent: label }),
       ...(n ? [el("span", { className: "n", textContent: n })] : []));
@@ -1281,6 +1309,76 @@ async function drawMap(list) {
   }
   if (pts.length) leafletMap.fitBounds(pts, { padding: [30, 30], maxZoom: 17 });
   else leafletMap.setView([25.8, 85.5], 7);
+}
+
+// ---- Table view: one row per land, sortable columns -------------------------------
+const tableSort = { key: "", dir: 1 };
+function tableView(list) {
+  const A = window.LandArea;
+  const pctOf = (l) => Math.round((1 - Math.min(gapsOf(l).length, 10) / 10) * 100);
+  const sqftOf = (l) => { const a = A.parseArea(l.area); return a.sqft ?? null; };
+  const COLS = [
+    { key: "photo", label: "", sort: (l) => (l.photos || []).length, cls: "hideSm hideMd" },
+    { key: "name", label: "Land", sort: (l) => l.name.toLowerCase() },
+    { key: "type", label: "Type · City", sort: (l) => l.type + l.location, cls: "hideSm" },
+    { key: "area", label: "Area", sort: (l) => sqftOf(l) ?? -1, num: true },
+    { key: "owner", label: "Owner · Khata / Khesra", sort: (l) => (l.owner || "~").toLowerCase(), cls: "hideSm" },
+    { key: "photos", label: "Photos", sort: (l) => (l.photos || []).length, num: true, cls: "hideSm" },
+    { key: "map", label: "Map", sort: (l) => (hasNum(l.lat) ? 2 : l.mapLink ? 1 : 0) },
+    { key: "pct", label: "Complete", sort: pctOf, cls: "hideSm" },
+  ];
+  const col = COLS.find((c) => c.key === tableSort.key);
+  const rows = col ? [...list].sort((a, b) => {
+    const x = col.sort(a), y = col.sort(b);
+    return (x < y ? -1 : x > y ? 1 : 0) * tableSort.dir;
+  }) : list;
+
+  const head = el("tr", {}, ...COLS.map((c) => {
+    const active = tableSort.key === c.key;
+    const btn = el("button", { type: "button", title: c.label ? `Sort by ${c.label}` : "Sort by photos" },
+      c.label, el("span", { className: "arrow", textContent: active ? (tableSort.dir > 0 ? "▲" : "▼") : "" }));
+    btn.onclick = () => {
+      if (tableSort.key === c.key) tableSort.dir *= -1;
+      else Object.assign(tableSort, { key: c.key, dir: c.num || c.key === "pct" ? -1 : 1 });
+      render();
+    };
+    const t = el("th", { className: [c.num ? "num" : "", c.cls || ""].join(" ").trim(), scope: "col" }, btn);
+    t.setAttribute("aria-sort", active ? (tableSort.dir > 0 ? "ascending" : "descending") : "none");
+    return t;
+  }));
+
+  const openLand = (l) => { state.view = "list"; render(); location.hash = "land-" + l.id; openFromHash(); };
+  const body = rows.map((l) => {
+    const first = sortPhotos(l.photos)[0];
+    const sq = sqftOf(l);
+    const pct = pctOf(l);
+    const link = el("a", { href: "#land-" + l.id, textContent: l.name });
+    link.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openLand(l); };
+    const tr = el("tr", { title: "Open " + l.name },
+      el("td", { className: "hideSm hideMd" }, first ? photoImg(first, "", "thumb") : el("span", { className: "no", textContent: "—" })),
+      el("td", { className: "name" }, link),
+      el("td", { className: "hideSm" }, el("span", { className: "tag " + typeClass(l.type), textContent: l.type }),
+        el("div", { className: "cityLine", textContent: l.location })),
+      el("td", { className: "num" }, sq != null ? A.formatBKD(sq) : el("span", { className: "no", textContent: "—" })),
+      el("td", { className: "hideSm" }, l.owner || "—", el("div", { className: "cityLine",
+        textContent: [l.khata && `Khata ${l.khata}`, l.khesra && `Khesra ${l.khesra}`].filter(Boolean).join(" · ") || "no khata / khesra" })),
+      td(String((l.photos || []).length), "num hideSm"),
+      el("td", {}, hasNum(l.lat) ? el("span", { className: "yes", textContent: "✓ exact" })
+        : l.mapLink ? el("span", { textContent: "link only" }) : el("span", { className: "no", textContent: "—" })),
+      el("td", { className: "hideSm" }, el("span", { className: "pct" }, el("div", { className: "meter" }, el("i", { style: `width:${pct}%` })), pct + "%")));
+    tr.onclick = () => openLand(l);
+    return tr;
+  });
+
+  const totalSq = rows.reduce((s, l) => s + (sqftOf(l) || 0), 0);
+  const foot = el("tr", {}, td("", "hideSm hideMd"), td(`${rows.length} lands`), td("", "hideSm"),
+    td(totalSq ? A.formatBKD(totalSq) : "—", "num"), td("", "hideSm"),
+    td(String(rows.reduce((s, l) => s + (l.photos || []).length, 0)), "num hideSm"),
+    td(`${rows.filter((l) => hasNum(l.lat)).length} exact`), td("", "hideSm"));
+  return el("section", { className: "calc" },
+    el("p", { className: "scope", textContent: "Click a column heading to sort; click a land to open it." }),
+    el("div", { className: "tableWrap" }, el("table", { className: "landT" },
+      el("thead", {}, head), el("tbody", {}, ...body), el("tfoot", {}, foot))));
 }
 
 // ---- Missing information -----------------------------------------------------

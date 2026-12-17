@@ -125,6 +125,20 @@ const server = http.createServer((q, r) => {
   p.once('dialog', (d) => d.accept()); await p.click('#deleteBtn'); await p.waitForSelector('#formDlg:not([open])', { state: 'attached' });
   ok(data().lands.length === total, 'delete land');
 
+  // --- table view
+  await p.locator('#viewRows .opt', { hasText: 'Table' }).click();
+  ok(await p.locator('table.landT tbody tr').count() === total, 'table: one row per land');
+  await p.locator('table.landT thead button', { hasText: 'Area' }).click();
+  const areas = await p.$$eval('table.landT tbody tr', (rs) => rs.map((r) => r.querySelector('td.num').textContent));
+  const toDhur = (s) => { let d = 0; for (const [, n, u] of s.matchAll(/([\d.]+) (Bigha|Katha|Dhur)/g)) d += +n * { Bigha: 400, Katha: 20, Dhur: 1 }[u]; return s.includes('—') ? -1 : d; };
+  const nums = areas.map(toDhur);
+  ok(nums.every((v, i) => i === 0 || nums[i - 1] >= v), 'table: Area sorts largest first');
+  ok((await p.locator('table.landT thead th', { hasText: 'Area' }).getAttribute('aria-sort')) === 'descending', 'table: sort direction announced');
+  const firstName = await p.locator('table.landT tbody tr td.name').first().innerText();
+  await p.locator('table.landT tbody tr').first().click();
+  await p.waitForTimeout(300);
+  ok((await p.textContent('#pageTitle')) === 'Land list' && await p.locator('.land.flash h2', { hasText: firstName.slice(0, 10) }).count() === 1, 'table: clicking a row opens that land');
+
   // --- views + backups
   for (const [v, t] of [['Land calculation', 'Land calculation'], ['Map', 'Map'], ['Missing info', 'Missing information']]) {
     await p.locator('#viewRows .opt', { hasText: v }).click();
