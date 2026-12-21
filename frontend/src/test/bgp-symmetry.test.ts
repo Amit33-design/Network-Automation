@@ -11,7 +11,9 @@ function parse(cfg: string, vendor: string) {
   for (const m of c.matchAll(/(?:ip address|ipaddress|address|family inet address)\s+(\d+\.\d+\.\d+\.\d+)/g)) ips.add(m[1])
   let asn = c.match(/^router bgp (\d+)/m)?.[1] ?? c.match(/autonomous-system (\d+)/)?.[1] ?? c.match(/configure bgp AS-number (\d+)/)?.[1] ?? ''
   const sess: Sess[] = []
-  if (vendor === 'Juniper') {
+  if (vendor === 'Nokia') {
+    for (const m of c.matchAll(/neighbor (\d+\.\d+\.\d+\.\d+) \{\s+peer-as (\d+)/g)) sess.push({ ip: m[1], ras: m[2] })
+  } else if (vendor === 'Juniper') {
     // group-level peer-as, neighbor-level override
     const groupAs: Record<string, string> = {}
     for (const m of c.matchAll(/set protocols bgp group (\S+) peer-as (\d+)/g)) groupAs[m[1]] = m[2]
@@ -67,7 +69,7 @@ function problems(devs: ReturnType<typeof buildDeviceList>, cfgs: Record<string,
   return { bad, sessions }
 }
 
-const VENDORS = ['Cisco', 'Arista', 'Juniper', 'Dell EMC', 'Extreme Networks', 'HPE Aruba']
+const VENDORS = ['Cisco', 'Arista', 'Juniper', 'Dell EMC', 'Extreme Networks', 'HPE Aruba', 'Nokia']
 
 describe('BGP sessions are symmetric with agreeing ASNs (AN4)', () => {
   for (const vendor of VENDORS) {

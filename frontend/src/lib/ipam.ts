@@ -1,5 +1,5 @@
-import type { BOMDevice } from '@/types'
-import { TENANT_OVERLAY, CAMPUS_VLANS, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
+import type { AppType, BOMDevice, UseCase } from '@/types'
+import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
 
 // ── IPAM data model ──────────────────────────────────────────────────────────
 // Canonical IP / VLAN / VNI planning, derived from the BOM + intent. This is
@@ -120,16 +120,16 @@ export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
 
 // ── VLAN / VNI plan ──────────────────────────────────────────────────────────
 
-export function genVLANs(useCase: string, devices: BOMDevice[] = []): VLANRow[] {
+export function genVLANs(useCase: string, devices: BOMDevice[] = [], appTypes: AppType[] = []): VLANRow[] {
   // AN10: each firewall HA cluster lands on one transit VLAN per switch.
   const transit: VLANRow[] = firewallTransitPlan(devices, useCase as never).map(g => ({
     id: g.vlan, name: `FW-TRANSIT-${g.cluster + 1}`, subnet: `${g.net}/${FW_HANDOFF_PREFIX}`, gw: `${g.ip} (${g.peer.hostname})`,
     dhcp: 'Static', purpose: `Firewall HA cluster transit — floating ${g.fwIp}`, layer: 'fw',
   }))
-  return [...genVLANsBase(useCase), ...transit]
+  return [...genVLANsBase(useCase, devices, appTypes), ...transit]
 }
 
-function genVLANsBase(useCase: string): VLANRow[] {
+function genVLANsBase(useCase: string, devices: BOMDevice[], appTypes: AppType[]): VLANRow[] {
   const isDC = useCase === 'dc' || useCase === 'multisite' || useCase === 'gpu'
   const base: VLANRow[] = [
     { id: 10,  name: 'MGMT',          subnet: '10.0.0.0/24',   gw: '10.0.0.1',   dhcp: '10.0.0.10–250',   purpose: 'Network device OOB management',  layer: 'mgmt'  },
@@ -146,8 +146,12 @@ function genVLANsBase(useCase: string): VLANRow[] {
   // VLAN 10, which every DC leaf uses as the tenant VLAN — and the old DC rows
   // (100 / 101 / 200) were configured nowhere.
   if (isDC) {
-    const t = TENANT_OVERLAY
-    return [{ id: t.vlan, name: t.vlanName, subnet: '10.10.0.0/16 (tenant block)', gw: 'Anycast gateway', dhcp: 'Static', purpose: `Tenant servers — L2VNI ${t.l2vni}, ${t.vrf}`, layer: 'leaf' }]
+    const { segments, l3 } = fabricOverlay(useCase, devices, appTypes)
+    return segments.map((g, i) => ({
+      id: g.vlan, name: g.name, subnet: i ? '<CHANGE-ME-storage-subnet>' : '10.10.0.0/16 (tenant block)',
+      gw: l3 ? `Anycast gateway (${g.gw})` : 'None generated (EXOS)', dhcp: 'Static',
+      purpose: `${i ? 'Storage' : 'Tenant servers'} — L2VNI ${g.l2vni}${l3 ? `, ${TENANT_OVERLAY.vrf}` : ''}`, layer: 'leaf',
+    }))
   }
   // AN7: the campus VLANs every campus generator configures. This list used to
   // put MGMT on VLAN 10 — which every generator uses for user data — and
@@ -169,11 +173,12 @@ function genVLANsBase(useCase: string): VLANRow[] {
  * generator configured — NetBox would have recorded a network that does not
  * exist.
  */
-export function genVNIs(): VNIRow[] {
+export function genVNIs(useCase: UseCase | '' = 'dc', devices: BOMDevice[] = [], appTypes: AppType[] = []): VNIRow[] {
   const t = TENANT_OVERLAY
+  const { segments, l3 } = fabricOverlay(useCase, devices, appTypes)
   return [
-    { vni: t.l2vni, vlan: String(t.vlan), type: 'L2', vrf: t.vrf, irb: 'Anycast gateway (<CHANGE-ME-tenant-anycast-gw>)', rt: t.rtL2 },
-    { vni: t.l3vni, vlan: '—', type: 'L3 IP-VRF', vrf: t.vrf, irb: 'Symmetric IRB (L3VNI)', rt: t.rtL3 },
+    ...segments.map(g => ({ vni: g.l2vni, vlan: String(g.vlan), type: 'L2' as const, vrf: l3 ? t.vrf : '—', irb: l3 ? `Anycast gateway (${g.gw})` : 'None generated (EXOS)', rt: g.rt })),
+    ...(l3 && segments.length ? [{ vni: t.l3vni, vlan: '—', type: 'L3 IP-VRF' as const, vrf: t.vrf, irb: 'Symmetric IRB (L3VNI)', rt: t.rtL3 }] : []),
   ]
 }
 
@@ -255,9 +260,10 @@ export function buildNetBoxIpamExport(
   totalEndpoints: number,
   numSites: number,
   devices: BOMDevice[],
+  appTypes: AppType[] = [],
 ): NetBoxIpamExport {
   const blocks = genIPBlocks(useCase, totalEndpoints, numSites, devices)
-  const vlans  = genVLANs(useCase, devices)
+  const vlans  = genVLANs(useCase, devices, appTypes)
   const rows   = genIPRows(useCase, devices)
   return {
     prefixesCsv: toNetBoxPrefixCsv(blocks, vlans),

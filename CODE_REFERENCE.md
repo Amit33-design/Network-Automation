@@ -699,9 +699,9 @@ JWT, optional `/api/auth/totp-verify` MFA step) and **local demo profiles**
   `Gap G-A9` describe block of `test/configgen.test.ts`.
 
 ### Storage networking + lossless QoS (G-A11, reworked in AQ8)
+- **DC overlay plan (AQ9)** — `overlaySegments(appTypes)` / `STORAGE_SEGMENTS` / `TENANT_OVERLAY` in `configgen.ts` are the only definition of the bridged segments (VLAN, VNI, route-target, gateway placeholder); all 8 leaf generators, `ipam.ts` (`genVLANs`/`genVNIs(useCase, devices, appTypes)`) and `design-caption.ts` `overlayLines(cfg)` use it. `fabricOverlay(useCase, devices, appTypes)` says what a design really runs (none on a Cumulus GPU fabric, no L3VNI on EXOS). `evpnMhLeafAsn` — one ASN per leaf on vendors without a peer-link.
 - **`FABRIC_QOS`** (exported) — RoCE DSCP 26, CNP 48, TCP storage 18; one plan for every vendor.
 - **`qosPortMax(dev, allDevices)`** — last port the lossless policy covers: host block AND fabric uplinks.
-- **`nxosStorageBlock` / `aristaStorageBlock(appTypes)`** — VLAN 201 (iSCSI) / 202 (NVMe-oF) + SVIs only.
   Their QoS is in `nxosGpuQoS` / `aristaGpuQoS(dev, storage, allDevices)`: NVMe/RoCE shares the
   RoCE no-drop class; iSCSI and NVMe/TCP get a guaranteed share + ECN, no PFC.
 - **`arubaRoceBlock(dev, storage, allDevices)`** — AOS-CX lossless pool, PFC priority 3, ECN threshold profile.
@@ -975,7 +975,7 @@ VNI" tabs.
 - `nvidiaSpectrumConfig(dev, idx, isGpu, allDevices, useCase)` (configgen.ts) — NVUE; GPU fabrics are pure eBGP L3, DC/multisite leaves are EVPN VTEPs on `TENANT_OVERLAY` with explicit RTs (AN11).
 - `extremeCampusConfig(dev, idx, allDevices, appTypes)` / `exosMgmtBlock(dev)` (configgen.ts, AN9) — EXOS campus distribution/access on `CAMPUS_VLANS`; `extremeExosConfig` dispatches campus tiers there and keeps only spine/leaf.
 - `firewallHandoffs(fw, allDevices, useCase): FirewallHandoff[]` / `firewallInsideNets(useCase)` (configgen.ts, AN8) — a firewall's end of every handoff /31, read from each peer's own `fwHandoffPlan`; used by the FTD, PAN-OS and FortiGate generators.
-- `genVLANs(useCase): VLANRow[]` / `genVNIs(): VNIRow[]`. DC returns the `TENANT_OVERLAY` VLAN; campus returns `CAMPUS_VLANS` (data 10 / voice 20 / mgmt 99 at 10.255.99.0/24, VIP .254) — the same constant every campus generator (Cisco/Arista/Juniper/Fortinet/Aruba) configures (AN7). Firewall rows carry the firewall's own end of the handoff /31.
+- `genVLANs(useCase, devices, appTypes): VLANRow[]` / `genVNIs(useCase, devices, appTypes): VNIRow[]`. DC returns the design's overlay segments (AQ9); campus returns `CAMPUS_VLANS` (data 10 / voice 20 / mgmt 99 at 10.255.99.0/24, VIP .254) — the same constant every campus generator (Cisco/Arista/Juniper/Fortinet/Aruba) configures (AN7). Firewall rows carry the firewall's own end of the handoff /31.
 - `toNetBoxPrefixCsv(blocks, vlans)` — `ipam.prefix` CSV (`prefix,status,
   role,vlan_vid,description`); aggregate blocks → `container`, VLAN subnets
   → `active`; de-duped by CIDR.

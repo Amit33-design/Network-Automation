@@ -240,7 +240,7 @@ function downloadCsv(content: string, baseName: string) {
   URL.revokeObjectURL(url)
 }
 
-function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: number, numSites: number, underlayProtocol: string, overlayProtocols: string[]) {
+function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: number, numSites: number, underlayProtocol: string, overlayProtocols: string[], appTypes: AppType[]) {
   const sections: string[] = []
 
   // IP Plan
@@ -253,7 +253,7 @@ function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: num
   // VLAN Design
   sections.push('VLAN DESIGN')
   sections.push('VLAN ID,Name,Subnet,Gateway,DHCP,Purpose,Layer')
-  genVLANs(useCase, devices).forEach(v => sections.push(`${v.id},"${v.name}","${v.subnet}","${v.gw}","${v.dhcp}","${v.purpose}","${v.layer}"`))
+  genVLANs(useCase, devices, appTypes).forEach(v => sections.push(`${v.id},"${v.name}","${v.subnet}","${v.gw}","${v.dhcp}","${v.purpose}","${v.layer}"`))
   sections.push('')
 
   // BGP/Routing
@@ -728,8 +728,8 @@ export function Step4NetworkDesign() {
   // Derived data for tabs
   const ipBlocks  = useMemo(() => genIPBlocks(useCase, totalEndpoints, numSites, generatedDevices), [useCase, totalEndpoints, numSites, generatedDevices])
   const ipRows    = useMemo(() => genIPRows(useCase, generatedDevices), [useCase, generatedDevices])
-  const vlans     = useMemo(() => genVLANs(useCase, generatedDevices), [useCase, generatedDevices])
-  const vnis      = useMemo(() => genVNIs(), [])
+  const vlans     = useMemo(() => genVLANs(useCase, generatedDevices, appTypes), [useCase, generatedDevices, appTypes])
+  const vnis      = useMemo(() => genVNIs(useCase, generatedDevices, appTypes), [useCase, generatedDevices, appTypes])
   const isDC      = useCase === 'dc' || useCase === 'multisite'
   const routing   = useMemo(() => genRoutingData(useCase, underlayProtocol, overlayProtocols, generatedDevices), [useCase, underlayProtocol, overlayProtocols, generatedDevices])
 
@@ -800,7 +800,7 @@ export function Step4NetworkDesign() {
   }
 
   function handleExportCSV() {
-    exportLLDCSV(useCase, generatedDevices, totalEndpoints, numSites, underlayProtocol, overlayProtocols)
+    exportLLDCSV(useCase, generatedDevices, totalEndpoints, numSites, underlayProtocol, overlayProtocols, appTypes)
   }
 
   const thCls = 'px-4 py-2 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider'
@@ -951,15 +951,15 @@ export function Step4NetworkDesign() {
               </div>
               <div className="flex flex-wrap gap-2">
                 <Button variant="secondary" onClick={() => {
-                  const x = buildNetBoxIpamExport(useCase, totalEndpoints, numSites, generatedDevices)
+                  const x = buildNetBoxIpamExport(useCase, totalEndpoints, numSites, generatedDevices, appTypes)
                   downloadCsv(x.prefixesCsv, `netbox-prefixes-${useCase || 'network'}`)
                 }}>↓ Prefixes CSV</Button>
                 <Button variant="secondary" onClick={() => {
-                  const x = buildNetBoxIpamExport(useCase, totalEndpoints, numSites, generatedDevices)
+                  const x = buildNetBoxIpamExport(useCase, totalEndpoints, numSites, generatedDevices, appTypes)
                   downloadCsv(x.vlansCsv, `netbox-vlans-${useCase || 'network'}`)
                 }}>↓ VLANs CSV</Button>
                 <Button variant="secondary" onClick={() => {
-                  const x = buildNetBoxIpamExport(useCase, totalEndpoints, numSites, generatedDevices)
+                  const x = buildNetBoxIpamExport(useCase, totalEndpoints, numSites, generatedDevices, appTypes)
                   downloadCsv(x.ipAddressesCsv, `netbox-ip-addresses-${useCase || 'network'}`)
                 }}>↓ IP Addresses CSV</Button>
               </div>

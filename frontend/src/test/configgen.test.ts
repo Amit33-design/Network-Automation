@@ -1373,7 +1373,7 @@ describe('Arista tenant gateway + MLAG ASN model (group Y4)', () => {
     expect(leaf).toMatch(/vrf instance TENANT-A/)
     expect(leaf).toMatch(/ip routing vrf TENANT-A/)
     expect(leaf).toMatch(/ip virtual-router mac-address/)
-    expect(leaf).toMatch(/interface Vlan10\n\s+description TENANT-A-ANYCAST-GW\n\s+vrf TENANT-A\n\s+ip address virtual <CHANGE-ME-tenant-anycast-gw>\/24/)
+    expect(leaf).toMatch(/interface Vlan10\n\s+description SERVERS ANYCAST-GW\n\s+mtu 9214\n\s+vrf TENANT-A\n\s+ip address virtual <CHANGE-ME-tenant-anycast-gw>\/24/)
     expect(leaf).toMatch(/vxlan vrf TENANT-A vni 50000/)
     expect(leaf).toMatch(/vrf TENANT-A\n\s+rd 10\.255\.2\.1:50000\n\s+route-target import evpn 65000:50000/)
   })
@@ -2099,7 +2099,7 @@ describe('Nokia, Dell and Extreme fabrics are deployable (group Z8)', () => {
     it(`${vendor}: the eBGP spine preserves the overlay next-hop (it is not a VTEP)`, () => {
       const c = fabric(vendor)
       expect(c['s1'], `${vendor} spine rewrites the EVPN next-hop to itself`)
-        .toMatch(/next-hop-self false|address-family l2vpn-evpn next-hop-unchanged|NH-UNCHANGED/)
+        .toMatch(/inter-as-vpn true|address-family l2vpn-evpn next-hop-unchanged|NH-UNCHANGED/)
     })
 
     it(`${vendor}: fabric interfaces are topology-driven, one per planned link`, () => {
@@ -2140,7 +2140,7 @@ describe('NVIDIA Cumulus border leaf terminates the firewall handoff (Z3b)', () 
     expect(c['l4']).toMatch(/nv set interface swp\d+ bridge domain br_default access 39\d\d/)
     expect(c['l4']).toMatch(/nv set interface vlan39\d\d ip address 10\.98\.\d+\.(\d+)\/29/)
     expect(c['l4']).toMatch(/nv set interface swp\d+ description FW-HANDOFF: V-FW-A01/)
-    expect(c['l4']).toMatch(/nv set vrf default router static 0\.0\.0\.0\/0 via 10\.98\.\d+\.\d+/)
+    expect(c['l4']).toMatch(/nv set vrf TENANT-A router static 0\.0\.0\.0\/0 via 10\.98\.\d+\.\d+/)
     // …and the fabric must actually LEARN that default
     expect(c['l4']).toContain('redistribute static enable on')
   })
@@ -2468,8 +2468,8 @@ describe('only leaves are VTEPs, and a VTEP has a tunnel source (AM3)', () => {
     const { devs, cfgs } = fabric('Dell EMC')
     for (const d of devs.filter(x => x.subLayer === 'leaf')) {
       expect(cfgs[d.id]).toMatch(/^nve\n\s+source-interface loopback 1/m)
-      expect(cfgs[d.id]).toMatch(/^virtual-network 1\n\s+vxlan-vni 10010/m)
-      expect(cfgs[d.id]).not.toMatch(/^interface virtual-network 1\n\s+vxlan-vni/m)
+      expect(cfgs[d.id]).toMatch(/^virtual-network 10\n\s+vxlan-vni 10010/m)
+      expect(cfgs[d.id]).not.toMatch(/^interface virtual-network 10\n\s+vxlan-vni/m)
     }
     for (const d of devs.filter(x => x.subLayer === 'spine')) {
       expect(cfgs[d.id]).not.toMatch(/vxlan-vni|advertise-all-vni|^nve$/m)

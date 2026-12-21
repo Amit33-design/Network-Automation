@@ -7,7 +7,7 @@
  */
 import type { BOMDevice } from '@/types'
 import { extractFacts, factPlatform, type DeviceFacts } from '@/lib/config-facts'
-import { CAMPUS_VLANS, TENANT_OVERLAY } from '@/lib/configgen'
+import { CAMPUS_VLANS, STORAGE_SEGMENTS, TENANT_OVERLAY } from '@/lib/configgen'
 import { stripComments } from '@/lib/config-text'
 
 /**
@@ -55,6 +55,16 @@ export function fhrpKind(cfg: string): string | undefined {
   if (/^\s*standby \d+ ip /m.test(cfg)) return 'HSRP'
   if (/vrrp/i.test(cfg) || /ip virtual-router/.test(cfg) || /virtual-gateway-address/.test(cfg)) return 'VRRP'
   return undefined
+}
+
+/** The bridged segments and L3VNI a VTEP's own config carries. */
+export function overlayLines(cfg: string): { l2: string[]; l3?: string } {
+  const t = TENANT_OVERLAY
+  const segs = [{ vlan: t.vlan, l2vni: t.l2vni }, ...STORAGE_SEGMENTS.filter(g => new RegExp(`\\b${g.l2vni}\\b`).test(cfg))]
+  return {
+    l2: segs.map(g => `VLAN ${g.vlan} → VNI ${g.l2vni}`),
+    l3: new RegExp(`\\b${t.l3vni}\\b`).test(cfg) ? `${t.vrf} · L3VNI ${t.l3vni}` : undefined,
+  }
 }
 
 /** Feature chips for a node, read from its own generated config (AQ1/AQ4). */
@@ -135,7 +145,6 @@ export function tierCaption(
     : has('ospf') ? 'OSPF'
     : has('bgp') ? (/unnumbered/.test(text) ? 'eBGP unnumbered (RFC 7938)' : 'eBGP underlay /31s') : undefined
   const parts: string[] = []
-  const t = TENANT_OVERLAY
   switch (sub) {
     case 'firewall': {
       const peers = devices.some(d => d.subLayer === 'leaf') ? 'the border leaves' : 'the distribution pair'
@@ -148,7 +157,10 @@ export function tierCaption(
       parts.push(has('evpn') ? 'EVPN route exchange (not a VTEP)' : 'pure L3 · ECMP')
       break
     case 'leaf': {
-      if (has('vxlan') && has('evpn')) parts.push(`VXLAN · VLAN ${t.vlan} ↔ VNI ${t.l2vni} · ${t.vrf} L3VNI ${t.l3vni}`)
+      if (has('vxlan') && has('evpn')) {
+        const o = overlayLines(text)
+        parts.push(`VXLAN · ${o.l2.join(', ')}`, o.l3 ?? 'L2 only — no tenant gateway')
+      }
       else parts.push(`${underlay ?? 'Routed'} uplinks · routed host ports`)
       const pt = pairTech(text)
       if (pt) parts.push(`${pt} multihoming`)
