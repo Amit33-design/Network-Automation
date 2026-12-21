@@ -375,7 +375,7 @@ const DEVICE_ICONS: Record<string, IconCmp> = {
   firewall: IconFirewall,
   'gpu-compute': IconGpu, 'oran-cu': IconServer, 'oran-du': IconServer,
   'oran-core': IconServer, server: IconServer,
-  'oran-ru': IconRadio, 'oran-timing': IconRadio,
+  ap: IconRadio, wlc: IconSatellite, 'oran-ru': IconRadio, 'oran-timing': IconRadio,
   'oran-fronthaul': IconSwitch,
   'cloud-gw': IconCloud, 'cloud-transit': IconCloud,
   'sdwan-controller': IconGlobe,

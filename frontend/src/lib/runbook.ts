@@ -23,7 +23,7 @@ import type { ValidationResult } from '@/lib/config-validator'
 
 /** Tiers touched during a push, in the order they must be changed. */
 const DEPLOY_ORDER = [
-  'firewall', 'wan-edge', 'core', 'spine', 'distribution', 'leaf', 'access',
+  'firewall', 'wan-edge', 'core', 'spine', 'distribution', 'wlc', 'leaf', 'access',
   'oran-core', 'oran-cu', 'oran-midhaul', 'oran-fronthaul', 'oran-du', 'oran-ru',
 ]
 
@@ -35,10 +35,11 @@ const ORDER_RATIONALE: Record<string, string> = {
   spine: 'One at a time; every leaf loses a path per spine, so confirm ECMP reconverges.',
   distribution: 'In HA pairs; verify FHRP mastership and access uplinks after each.',
   leaf: 'In vPC/MLAG pairs — both members of a pair together, never split.',
+  wlc: 'Active controller first, then form the HA pair; access points join only after the access switches are up.',
   access: 'Batch by wiring closet; verify one port per closet before moving on.',
 }
 
-const NON_DEPLOYABLE = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit'])
+const NON_DEPLOYABLE = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit', 'ap'])
 
 export interface RunbookInput {
   devices: BOMDevice[]

@@ -46,6 +46,7 @@ export function netboxCableType(cableType: string, medium?: string): string {
   // alone cannot work: "MPO" is a connector, not a glass, so every MPO run
   // used to fall through to the `smf` default below and NetBox recorded a
   // multimode OM4 trunk as single-mode.
+  if (/^cat6a/i.test(cableType || '')) return 'cat6a'
   if (medium === 'copper') return 'dac-passive'
   if (medium === 'aoc') return 'aoc'
   if (medium === 'mmf') return 'mmf'

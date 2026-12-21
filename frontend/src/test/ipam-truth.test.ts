@@ -90,7 +90,8 @@ describe('IPAM export vs generated configs (AF3)', () => {
       const { configs, blocks } = design(useCase)
       const declared = blocks.map(b => b.subnet)
       for (const [id, cfg] of Object.entries(configs)) {
-        for (const ip of addressesIn(stripComments(cfg))) {
+        // An ACL that denies RFC 1918 space names it; it does not use it.
+        for (const ip of addressesIn(stripComments(cfg).replace(/^\s*deny .*$/gm, ''))) {
           if (!declared.some(p => inPrefix(ip, p))) {
             misses.push(`${useCase}/${id}: ${ip} is in no declared prefix`)
           }

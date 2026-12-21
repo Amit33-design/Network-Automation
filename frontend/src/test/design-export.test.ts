@@ -17,6 +17,8 @@ const MOCK_STATE: AppState = {
   siteCode: 'IAD',
   scale: 'medium',
   redundancy: 'dual',
+  campusTopology: '',
+  campusWireless: '',
   linkDistances: { 'spine-leaf': 100, 'dist-access': 50, 'core-dist': 200, 'wan-edge': 5000 },
   devices: [
     { id: 'spine-1', hostname: 'IAD-SP-01', role: 'spine', subLayer: 'spine', model: 'N9K-C9364C', vendor: 'Cisco', count: 2, unitPrice: 35000, totalPrice: 70000, speed: '100G', ports: 64, uplinks: 0, features: [] },

@@ -11,7 +11,7 @@ import { bfdTimers, bgpTimers } from '@/lib/routing-design'
  */
 
 /** Tiers that end a path: traffic is never forwarded through them. */
-const ENDPOINT = new Set(['gpu-compute', 'firewall', 'access'])
+const ENDPOINT = new Set(['gpu-compute', 'firewall', 'access', 'ap', 'wlc'])
 
 export type CableGraph = Map<string, Map<string, number>>
 
@@ -31,9 +31,13 @@ export function pathsFrom(src: string, graph: CableGraph, devices: BOMDevice[], 
   const queue = [src]
   for (let i = 0; i < queue.length; i++) {
     const at = queue[i]
-    if (at !== src && ENDPOINT.has(tier.get(at) ?? '')) continue
+    const from = tier.get(at) ?? ''
+    // An access switch forwards to its access points and to nothing else;
+    // an access point reaches the network only through its access switch.
+    const apOnly = at !== src && from === 'access' && tier.get(paths.get(at)!.at(-2)!) !== 'ap'
+    if (at !== src && ENDPOINT.has(from) && from !== 'access') continue
     for (const next of graph.get(at)?.keys() ?? []) {
-      if (next === failed || paths.has(next)) continue
+      if (next === failed || paths.has(next) || (apOnly && tier.get(next) !== 'ap')) continue
       paths.set(next, [...paths.get(at)!, next])
       queue.push(next)
     }
@@ -80,6 +84,8 @@ export function failureImpact(failed: BOMDevice, devices: BOMDevice[], graph: Ca
   let partner: string | undefined
   if (failed.subLayer === 'firewall') {
     partner = firewallClusters(devices).find(c => c.members.some(f => f.id === failed.id))?.members.find(f => f.id !== failed.id)?.hostname
+  } else if (failed.subLayer === 'core' || failed.subLayer === 'wlc') {
+    partner = devices.find(d => d.subLayer === failed.subLayer && d.id !== failed.id)?.hostname
   } else if (failed.subLayer === 'leaf' || failed.subLayer === 'distribution') {
     const pair = (d: BOMDevice) => haPairInfo(d, roleIndex(d, devices, 0)).pairId
     partner = devices.find(d => d.subLayer === failed.subLayer && d.id !== failed.id && pair(d) === pair(failed))?.hostname

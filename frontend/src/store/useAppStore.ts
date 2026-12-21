@@ -44,6 +44,8 @@ interface AppStore extends AppState {
   setOverlayProtocols: (o: string[]) => void
   setProtoFeatures: (f: string[]) => void
   setFirewallModel: (m: FirewallModel) => void
+  setCampusTopology: (campusTopology: AppState['campusTopology']) => void
+  setCampusWireless: (campusWireless: AppState['campusWireless']) => void
   setRedundancyModel: (m: RedundancyModel) => void
   setNumSites: (n: number) => void
   setVpnType: (v: VpnType) => void
@@ -124,6 +126,8 @@ const DEFAULT_STATE: AppState = {
   overlayProtocols: [],
   protoFeatures: [],
   firewallModel: '',
+  campusTopology: '',
+  campusWireless: '',
   redundancyModel: 'ha',
   numSites: 1,
   vpnType: '',
@@ -183,6 +187,8 @@ export const useAppStore = create<AppStore>()(
       setOverlayProtocols: overlayProtocols => set({ overlayProtocols }),
       setProtoFeatures: protoFeatures => set({ protoFeatures }),
       setFirewallModel: firewallModel => set({ firewallModel }),
+      setCampusTopology: campusTopology => set({ campusTopology, configs: {} }),
+      setCampusWireless: campusWireless => set({ campusWireless, configs: {} }),
       setRedundancyModel: redundancyModel => set({ redundancyModel }),
       setNumSites: numSites => set({ numSites }),
       setVpnType: vpnType => set({ vpnType }),
@@ -259,6 +265,8 @@ export const useAppStore = create<AppStore>()(
         overlayProtocols: state.overlayProtocols,
         protoFeatures: state.protoFeatures,
         firewallModel: state.firewallModel,
+        campusTopology: state.campusTopology,
+        campusWireless: state.campusWireless,
         redundancyModel: state.redundancyModel,
         numSites: state.numSites,
         vpnType: state.vpnType,

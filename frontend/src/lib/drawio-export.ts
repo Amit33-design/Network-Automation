@@ -29,6 +29,8 @@ const SHAPE: Record<string, string> = {
   access: 'mxgraph.cisco.switches.catalyst_702x_702x',
   firewall: 'mxgraph.cisco.firewalls.firewall',
   'wan-edge': 'mxgraph.cisco.routers.router',
+  wlc: 'mxgraph.cisco.wireless.wlan_controller',
+  ap: 'mxgraph.cisco.wireless.wireless_transport',
   'gpu-compute': 'mxgraph.cisco.servers.standard_server',
   'cloud-gw': 'mxgraph.cisco.storage.cloud',
   'cloud-transit': 'mxgraph.cisco.storage.cloud',
@@ -43,6 +45,8 @@ const COLOR: Record<string, string> = {
   access: '#f8cecc',
   firewall: '#e1d5e7',
   'wan-edge': '#ffe6cc',
+  wlc: '#d5e8d4',
+  ap: '#f5f5f5',
   'gpu-compute': '#f5f5f5',
   'cloud-gw': '#dae8fc',
   'cloud-transit': '#dae8fc',
@@ -55,7 +59,7 @@ const COLOR: Record<string, string> = {
  */
 const ROW_ORDER = [
   'firewall', 'wan-edge', 'core', 'spine', 'cloud-transit', 'cloud-gw',
-  'distribution', 'leaf', 'access', 'oran-cu', 'oran-du', 'oran-fronthaul',
+  'distribution', 'wlc', 'leaf', 'access', 'ap', 'oran-cu', 'oran-du', 'oran-fronthaul',
   'oran-ru', 'gpu-compute',
 ]
 

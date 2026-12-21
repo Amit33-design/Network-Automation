@@ -12,7 +12,7 @@
 import { describe, it, expect } from 'vitest'
 import type { UseCase } from '@/types'
 import { buildDeviceList, buildCabling } from '@/lib/bom'
-import { generateAllConfigs, fabricInterfaceView, borderLeaves, leafHostPortMax, fwHandoffPlan } from '@/lib/configgen'
+import { accessApPorts, generateAllConfigs, fabricInterfaceView, borderLeaves, leafHostPortMax, fwHandoffPlan } from '@/lib/configgen'
 import { stripComments } from '@/lib/config-text'
 import { expandCablePlan, toNetBoxInterfaceCsv } from '@/lib/netbox-dcim'
 
@@ -180,7 +180,7 @@ describe('campus access uplinks and distribution downlinks (AP3)', () => {
     expect(a).not.toMatch(/interface Ethernet4[78]\n\s+description "UPLINK/)
     const juniper = design('Juniper', 'campus')
     const j = juniper.configs[juniper.devices.find(d => d.subLayer === 'access')!.id]
-    expect(j).not.toMatch(/set interfaces ge-0\/0\/4[67] unit 0 family ethernet-switching interface-mode trunk/)
+    expect(j).not.toMatch(/set interfaces ge-0\/0\/4[67] description "UPLINK/)
   })
 
   it('FortiSwitch: distribution configures every downlink, access has both split uplinks and all edge ports', () => {
@@ -191,7 +191,7 @@ describe('campus access uplinks and distribution downlinks (AP3)', () => {
     expect(downlinks).toBeGreaterThan(1)
     expect(configs[acc.id]).toMatch(/UPLINK-1 to \S+-DIST-A01/)
     expect(configs[acc.id]).toMatch(/UPLINK-2 to \S+-DIST-A02/)
-    expect([...configs[acc.id].matchAll(/set security-mode 802\.1X/g)].length).toBe(acc.ports || 48)
+    expect([...configs[acc.id].matchAll(/set security-mode 802\.1X/g)].length).toBe((acc.ports || 48) - accessApPorts(acc, devices).length)
   })
 })
 

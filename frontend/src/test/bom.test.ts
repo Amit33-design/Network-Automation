@@ -6,7 +6,7 @@ import type { BOMDevice } from '@/types'
 describe('buildDeviceList', () => {
   it('returns correct device count for dc/small', () => {
     const devices = buildDeviceList({ useCase: 'dc', scale: 'small', siteCode: 'TST' })
-    expect(devices.length).toBe(6) // 2 spine + 4 leaf
+    expect(devices.length).toBe(8) // 2 spine + 4 leaf + a perimeter firewall pair
   })
 
   it('returns correct device count for gpu/large', () => {
@@ -558,8 +558,9 @@ describe('Endpoint-driven port-math for all use cases', () => {
       })
       const access = devices.filter(d => d.subLayer === 'access')
       const dist = devices.filter(d => d.subLayer === 'distribution')
-      // rawAccess = ceil(2000/44) = 46 → 46
-      expect(access.length).toBe(46)
+      // 67 access points (one per 30 endpoints) take ports too:
+      // rawAccess = ceil((2000 + 67)/44) = 47 → 48
+      expect(access.length).toBe(48)
       // Cat9500: 48-4=44 downlinks; rawDist = ceil(46/44) = 2 → 2
       expect(dist.length).toBeGreaterThanOrEqual(2)
     })

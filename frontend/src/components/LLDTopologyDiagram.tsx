@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
-import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
+import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, campusCoreLinks, handoffPeers, wlcLinks, accessApPorts, wirelessControl, WLAN_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
 import { LAYER_ADJACENCY } from '@/lib/bom'
 import { designFacts, codeOnlyConfigs, tierCaption, campusEndpointCaption, featuresOf, overlayLines } from '@/lib/design-caption'
 import { tierIcon } from '@/components/icons'
@@ -265,71 +265,96 @@ function buildDCLLD(devices: BOMDevice[], sc: string, useCase = 'dc'): LLDTopo {
 // ─── Campus LLD ───────────────────────────────────────────────────────────────
 
 function buildCampusLLD(devices: BOMDevice[], sc: string): LLDTopo {
-  // AO3: the campus LLD drew a core pair and two WAN routers the campus BOM does
-  // not contain, and none of its 23 addresses was in any config. It now draws
-  // the BOM's firewalls, distribution and access switches with addresses from
-  // the campus allocators (AN7 VLAN plan, AN8 firewall handoff).
+  // AO3/AQ14/AQ15: one row per tier the BOM contains (firewall, core,
+  // distribution with the wireless controllers beside it, access, access
+  // points), with addresses and links from the campus allocators.
   const IF_CAP = 6
-  const Y = { fw: 60, dist: 240, access: 440 }
-  const fwDevs = devices.filter(d => d.subLayer === 'firewall')
-  const distDevs = devices.filter(d => d.subLayer === 'distribution')
-  const accDevs = devices.filter(d => d.subLayer === 'access')
-  const shownFws = fwDevs.slice(0, 2)
-  const shownDist = distDevs.slice(0, 4)
-  const shownAcc = accDevs.slice(0, 4)
-  const shownHosts = new Set([...shownFws, ...shownDist, ...shownAcc].map(d => d.hostname))
+  const of = (sub: string) => devices.filter(d => d.subLayer === sub)
+  const all = { fw: of('firewall'), core: of('core'), dist: of('distribution'), wlc: of('wlc'), acc: of('access'), ap: of('ap') }
+  const shown = {
+    fw: all.fw.slice(0, 2), core: all.core.slice(0, 2), dist: all.dist.slice(0, 4), wlc: all.wlc.slice(0, 2),
+    acc: all.acc.slice(0, 4), ap: all.ap.slice(0, Math.min(4, all.acc.length)),
+  }
   const { data, voice, mgmt } = CAMPUS_VLANS
+  const handoff = handoffPeers(devices, 'campus')
+  const wireless = wirelessControl(devices)
   const ifaces = (d: BOMDevice): LLDInterface[] => {
-    const all = fabricInterfaceView(d, devices, 'campus')
-    const rows: LLDInterface[] = all.slice(0, IF_CAP).map(i => ({ name: i.name, ip: i.ip, vlan: i.peer ? `→ ${i.peer}` : undefined }))
-    if (all.length > IF_CAP) rows.push({ name: `+${all.length - IF_CAP} more`, ip: '—' })
+    const v = fabricInterfaceView(d, devices, 'campus')
+    const rows: LLDInterface[] = v.slice(0, IF_CAP).map(i => ({ name: i.name, ip: i.ip, vlan: i.peer ? `→ ${i.peer}` : undefined }))
+    if (v.length > IF_CAP) rows.push({ name: `+${v.length - IF_CAP} more`, ip: '—' })
     return rows
   }
 
-  const zones: LLDZone[] = ([
-    { id: 'z-fw', label: 'PERIMETER', sublabel: 'Firewalls · routed /31 handoff to the distribution pair',
-      yStart: 0, yEnd: 180, fill: 'rgba(127,29,29,0.22)', stroke: '#B91C1C' },
-    { id: 'z-dist', label: 'DISTRIBUTION', sublabel: `OSPF area 0 · FHRP VIP ${mgmt.vip} on VLAN ${mgmt.id} · L3 gateway for VLAN ${data.id}`,
-      yStart: 180, yEnd: 380, fill: 'rgba(29,78,216,0.20)', stroke: '#1D4ED8' },
-    { id: 'z-access', label: 'ACCESS', sublabel: '802.1X · PoE · split uplinks to the distribution pair',
-      yStart: 380, yEnd: 590, fill: 'rgba(21,128,61,0.20)', stroke: '#15803D' },
-    { id: 'z-ep', label: 'ENDPOINTS', sublabel: `VLAN ${data.id} ${data.name} · VLAN ${voice.id} ${voice.name} (with voice) · native VLAN ${mgmt.id}`,
-      yStart: 590, yEnd: 740, fill: 'rgba(28,25,23,0.20)', stroke: '#57534E' },
-  ] as LLDZone[]).filter(z => z.id !== 'z-fw' || shownFws.length > 0)
-
-  const NW = 210
-  const fwXs = xCenter(Math.max(1, shownFws.length), 160, NW)
-  const fwNodes = shownFws.map((d, i) => mkNode(`fw${i}`, d.hostname, d.model, 'firewall', d.vendor, fwXs[i], Y.fw, NW, 110, {
-    interfaces: ifaces(d), services: ['NGFW', 'Routed handoff'],
-  }))
-  const dXs = xCenter(Math.max(1, shownDist.length), 30, NW)
-  const distNodes = shownDist.map((d, i) => mkNode(`dist${i}`, d.hostname, d.model, 'distribution', d.vendor, dXs[i], Y.dist, NW, 130, {
-    interfaces: ifaces(d), configLines: [`VLAN ${data.id} SVI + FHRP`, `VLAN ${mgmt.id} mgmt · VIP ${campusBlockOf(d, devices).mgmt.vip}`, 'OSPF area 0'],
-    services: ['OSPF', 'FHRP', 'STP root'],
-  }))
-  const aXs = xCenter(Math.max(1, shownAcc.length), 30, NW)
-  const accNodes = shownAcc.map((d, i) => mkNode(`acc${i}`, d.hostname, d.model, 'access', d.vendor, aXs[i], Y.access, NW, 110, {
-    interfaces: ifaces(d), configLines: [`VLAN ${data.id} access · 802.1X`, `Default → ${campusBlockOf(d, devices).mgmt.vip}`], services: ['802.1X', 'PoE'],
-  }))
+  // Rows stack: a tier the design does not have takes no space.
+  const zones: LLDZone[] = []
+  const nodes: LLDNode[] = []
   const nodeOf = new Map<string, LLDNode>()
-  ;[...shownFws, ...shownDist, ...shownAcc].forEach((d, i) => nodeOf.set(d.hostname, [...fwNodes, ...distNodes, ...accNodes][i]))
+  let y = 0
+  const zone = (id: string, label: string, sublabel: string, h: number, colour: keyof typeof ROW_FILLS) => {
+    zones.push({ id, label, sublabel, yStart: y, yEnd: y + h, fill: ROW_FILLS[colour][0], stroke: ROW_FILLS[colour][1] })
+    y += h
+  }
+  const place = (devs: BOMDevice[], h: number, make: (d: BOMDevice) => { tier: string; opts: Partial<LLDNode> }) => {
+    const NW = devs.length > 5 ? 176 : 210
+    const xs = xCenter(Math.max(1, devs.length), devs.length > 5 ? 14 : devs.length > 2 ? 30 : 160, NW)
+    devs.forEach((d, i) => {
+      const { tier, opts } = make(d)
+      const n = mkNode(`${d.subLayer}${i}`, d.hostname, d.model, tier, d.vendor, xs[i], y + 60, NW, h, { interfaces: ifaces(d), ...opts })
+      nodes.push(n)
+      nodeOf.set(d.hostname, n)
+    })
+  }
+  if (shown.fw.length) {
+    place(shown.fw, 110, () => ({ tier: 'firewall', opts: { services: ['NGFW'] } }))
+    zone('z-fw', 'PERIMETER', 'Firewalls', 190, 'red')
+  }
+  if (shown.core.length) {
+    place(shown.core, 130, () => ({ tier: 'core', opts: { configLines: ['Routed only: no user VLAN reaches the core'], services: ['OSPF'] } }))
+    zone('z-core', 'CORE', 'OSPF area 0', 210, 'purple')
+  }
+  // The controllers attach to the first distribution pair, so they share its row.
+  place([...shown.dist, ...shown.wlc], 130, d => d.subLayer === 'wlc'
+    ? { tier: 'wlc', opts: { configLines: [`Wireless clients: VLAN ${WLAN_VLANS.corp.id} ${WLAN_VLANS.corp.name} · VLAN ${WLAN_VLANS.guest.id} ${WLAN_VLANS.guest.name}`], services: ['CAPWAP'] } }
+    : { tier: 'distribution', opts: { configLines: [`VLAN ${data.id} SVI + FHRP`, `VLAN ${mgmt.id} mgmt · VIP ${campusBlockOf(d, devices).mgmt.vip}`, 'OSPF area 0'], services: ['OSPF', 'FHRP', 'STP root'] } })
+  zone('z-dist', shown.core.length ? 'DISTRIBUTION' : 'COLLAPSED CORE / DISTRIBUTION', `OSPF area 0 · L3 gateway for VLAN ${data.id}`, 210, 'blue')
+  place(shown.acc, 110, d => ({ tier: 'access', opts: { configLines: [`VLAN ${data.id} access · 802.1X`, `Default → ${campusBlockOf(d, devices).mgmt.vip}`], services: ['802.1X', 'PoE'] } }))
+  zone('z-access', 'ACCESS', 'Split uplinks to the distribution pair', 200, 'green')
+  if (shown.ap.length) {
+    place(shown.ap, 80, () => ({ tier: 'ap', opts: { interfaces: [{ name: 'eth0', ip: 'DHCP', vlan: `VLAN ${WLAN_VLANS.ap.id}` }], services: ['Wi-Fi 7', 'PoE'] } }))
+    zone('z-ap', 'ACCESS POINTS', `${all.ap.length} access points on VLAN ${WLAN_VLANS.ap.id} · ${wireless!.label}`, 170, 'teal')
+  }
+  zone('z-ep', 'ENDPOINTS', `VLAN ${data.id} ${data.name} · VLAN ${voice.id} ${voice.name} (with voice) · native VLAN ${mgmt.id}`, 90, 'amber')
 
   const links: LLDLink[] = []
-  // Firewall handoffs, read from the distribution side's own plan.
-  for (const d of shownDist) for (const h of fabricInterfaceView(d, devices, 'campus').filter(i => i.kind === 'handoff' && i.peer && shownHosts.has(i.peer))) {
-    links.push(mkLink(nodeOf.get(h.peer!)!.id, nodeOf.get(d.hostname)!.id, 'inside', h.name, '', 'Routed handoff', { subnet: h.ip }))
+  const add = (a: string, b: string, l: LLDLink) => { if (nodeOf.has(a) && nodeOf.has(b)) links.push(l) }
+  const id = (h: string) => nodeOf.get(h)?.id ?? ''
+  // Firewall handoffs, read from the switch side's own plan.
+  for (const p of handoff.peers) for (const h of fabricInterfaceView(p, devices, 'campus').filter(i => i.kind === 'handoff' && i.peer)) {
+    add(h.peer!, p.hostname, mkLink(id(h.peer!), id(p.hostname), 'inside', h.name, '', 'Routed handoff', { subnet: h.ip }))
+  }
+  for (const c of shown.core) for (const l of campusCoreLinks(c, devices)) {
+    add(c.hostname, l.peer.hostname, mkLink(id(c.hostname), id(l.peer.hostname), l.name, l.peerName, '', 'Routed /31', { subnet: `${l.localIp}/31` }))
+  }
+  for (const l of wlcLinks(devices)) {
+    add(l.dist.hostname, l.wlc.hostname, mkLink(id(l.dist.hostname), id(l.wlc.hostname), l.pairs[0].distIf, l.pairs[0].wlcIf, '', `LACP ×${l.pairs.length}`))
   }
   // Access uplinks: UPLINK-1 / UPLINK-2 to the switch's own distribution pair.
-  for (const a of shownAcc) campusUplinkPeers(a, devices).forEach((h, k) => nodeOf.has(h) && links.push(mkLink(nodeOf.get(h)!.id, nodeOf.get(a.hostname)!.id, 'downlink trunk', `UPLINK-${k + 1}`, '', `Trunk · native ${mgmt.id}`)))
+  for (const a of shown.acc) {
+    campusUplinkPeers(a, devices).forEach((h, k) => add(h, a.hostname, mkLink(id(h), id(a.hostname), 'downlink trunk', `UPLINK-${k + 1}`, '', `Trunk · native ${mgmt.id}`)))
+    for (const x of accessApPorts(a, devices)) add(a.hostname, x.ap.hostname, mkLink(id(a.hostname), id(x.ap.hostname), x.name, 'eth0', '', 'PoE'))
+  }
 
-  const more = (shown: number, all: number, what: string) => all > shown ? ` (showing ${shown} of ${all} ${what})` : ''
+  const more = (n: number, total: number, what: string) => total > n ? ` (showing ${n} of ${total} ${what})` : ''
+  const count = [
+    [all.fw.length, 'firewall'], [all.core.length, 'core'], [all.dist.length, 'distribution'], [all.wlc.length, 'wireless controller'],
+    [all.acc.length, 'access'], [all.ap.length, 'access point'],
+  ].filter(([n]) => n).map(([n, w]) => `${n} ${w}`).join(' · ')
   return {
-    nodes: [...fwNodes, ...distNodes, ...accNodes], links, zones, cabling: [],
+    nodes, links, zones, cabling: [],
     title: `CAMPUS LLD${sc ? ` · ${sc}` : ''}`,
-    subtitle: `${distDevs.length} distribution · ${accDevs.length} access · ${fwDevs.length} firewall` +
-      more(shownDist.length, distDevs.length, 'distribution') + more(shownAcc.length, accDevs.length, 'access') +
+    subtitle: count + more(shown.dist.length, all.dist.length, 'distribution') + more(shown.acc.length, all.acc.length, 'access') +
       ' · addresses from the generated configs',
-    svgH: 760,
+    svgH: y + 20,
   }
 }
 
@@ -556,7 +581,7 @@ function buildRawLLD(devices: BOMDevice[], useCase: string, sc: string): LLDTopo
 /** Zone id → the BOM tier whose configs caption it. */
 const ZONE_TIER: Record<string, string> = {
   'z-fw': 'firewall', 'z-firewall': 'firewall', 'z-spine': 'spine', 'z-leaf': 'leaf',
-  'z-dist': 'distribution', 'z-access': 'access', 'z-wan-edge': 'wan-edge', 'z-oran-midhaul': 'oran-midhaul',
+  'z-core': 'core', 'z-dist': 'distribution', 'z-access': 'access', 'z-wan-edge': 'wan-edge', 'z-oran-midhaul': 'oran-midhaul',
 }
 
 /**

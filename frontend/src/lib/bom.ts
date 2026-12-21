@@ -1,6 +1,6 @@
-import type { AppState, BOMDevice, BudgetTier, Scale, UseCase } from '@/types'
+import type { AppState, BOMDevice, BudgetTier, CampusTopology, CampusWireless, Scale, UseCase } from '@/types'
 import { PRODUCTS } from './products'
-import { peerLinkPorts, leafHostPortMax, campusBlocks, campusDownlinkMax } from './configgen'
+import { peerLinkPorts, wlcLinks, wirelessControl, handoffPeers, leafHostPortMax, campusBlocks, campusDownlinkMax } from './configgen'
 
 // ── Scale definitions ────────────────────────────────────────────────────────
 
@@ -42,7 +42,7 @@ const SCALE_DEFS: Record<Scale, Record<UseCase, RoleCounts>> = {
 const PREFERRED_PRODUCTS: Record<UseCase, Record<string, string>> = {
   dc:         { spine: 'nxos-9336c',   leaf: 'nxos-93180yc', firewall: 'ftd4145' },
   gpu:        { spine: 'nxos-9364c',   leaf: 'nxos-9332c' },
-  campus:     { distribution: 'cat9500', access: 'cat9200',  firewall: 'ftd4145' },
+  campus:     { core: 'cat9500-32c', distribution: 'cat9500', access: 'cat9200',  firewall: 'ftd4145', wlc: 'cat9800-40', ap: 'cw9172i' },
   wan:        { 'wan-edge': 'asr1002hx' },
   multisite:  { spine: 'nxos-9336c',   leaf: 'nxos-93180yc', 'wan-edge': 'viptela-vedge', firewall: 'ftd4145' },
   // AA2: the cloud gateways are virtual appliances that terminate tunnels —
@@ -60,13 +60,13 @@ const VENDOR_PRODUCT_MAP: Record<string, Partial<Record<UseCase, Record<string, 
   'Arista': {
     dc:        { spine: 'arista-7800r3',    leaf: 'arista-7050cx3' },
     gpu:       { spine: 'arista-7800r3',    leaf: 'arista-7050cx3' },
-    campus:    { distribution: 'arista-750', access: 'arista-720xp' },
+    campus:    { core: 'arista-7050cx3', distribution: 'arista-750', access: 'arista-720xp', wlc: '', ap: 'arista-c460' },
     multisite: { spine: 'arista-7800r3',    leaf: 'arista-7050cx3' },
   },
   'Juniper': {
     dc:        { spine: 'juniper-qfx5130', leaf: 'juniper-qfx5120', firewall: 'juniper-srx4600' },
     gpu:       { spine: 'juniper-qfx5130', leaf: 'juniper-qfx5120' },
-    campus:    { distribution: 'juniper-ex4650', access: 'juniper-ex4400', firewall: 'juniper-srx4600' },
+    campus:    { core: 'juniper-qfx5120-32c', distribution: 'juniper-ex4650', access: 'juniper-ex4400', wlc: '', ap: 'juniper-ap47', firewall: 'juniper-srx4600' },
     wan:       { 'wan-edge': 'juniper-mx204' },
     multisite: { spine: 'juniper-qfx5130', leaf: 'juniper-qfx5120', 'wan-edge': 'juniper-mx204', firewall: 'juniper-srx4600' },
     multicloud: { firewall: 'juniper-srx4600', 'wan-edge': 'juniper-mx204' },
@@ -80,7 +80,7 @@ const VENDOR_PRODUCT_MAP: Record<string, Partial<Record<UseCase, Record<string, 
   },
   'Fortinet': {
     dc:        { firewall: 'fortinet-fg2600f' },
-    campus:    { firewall: 'fortinet-fg2600f', distribution: 'fortinet-fst1024e', access: 'fortinet-fst148f' },
+    campus:    { firewall: 'fortinet-fg2600f', core: 'fortinet-fs3032e', distribution: 'fortinet-fst1024e', access: 'fortinet-fst148f', wlc: '', ap: 'fortinet-fap231k' },
     multisite: { firewall: 'fortinet-fg2600f' },
     multicloud: { firewall: 'fortinet-fg2600f' },
   },
@@ -90,7 +90,7 @@ const VENDOR_PRODUCT_MAP: Record<string, Partial<Record<UseCase, Record<string, 
     multisite: { spine: 'dell-z9332f',  leaf: 'dell-s5248f' },
   },
   'HPE Aruba': {
-    campus:    { distribution: 'aruba-cx6400', access: 'aruba-cx6300' },
+    campus:    { core: 'aruba-cx8325-32c', distribution: 'aruba-cx6400', access: 'aruba-cx6300', wlc: '', ap: 'aruba-ap735' },
     dc:        { spine: 'aruba-cx10000', leaf: 'aruba-cx6400' },
     multisite: { spine: 'aruba-cx10000', leaf: 'aruba-cx6400' },
   },
@@ -101,7 +101,7 @@ const VENDOR_PRODUCT_MAP: Record<string, Partial<Record<UseCase, Record<string, 
   'Extreme Networks': {
     dc:        { spine: 'extreme-8720',  leaf: 'extreme-8520' },
     multisite: { spine: 'extreme-8720',  leaf: 'extreme-8520' },
-    campus:    { distribution: 'extreme-5720', access: 'extreme-5420' },
+    campus:    { core: 'extreme-8720', distribution: 'extreme-5720', access: 'extreme-5420', wlc: '', ap: 'extreme-ap5020' },
   },
   'Nokia': {
     dc:        { spine: 'nokia-srl-7250ixr', leaf: 'nokia-srl-7220d3' },
@@ -127,7 +127,7 @@ const BUDGET_TIER_PREFS: Record<string, Partial<Record<UseCase, Record<string, s
   smb: {
     dc:        { spine: 'nxos-3232c',  leaf: 'nxos-93108tc', firewall: 'ftd1150' },
     gpu:       { spine: 'nxos-3232c',  leaf: 'nxos-93108tc' },
-    campus:    { distribution: 'cat9300', access: 'cat9200', firewall: 'ftd1150' },
+    campus:    { core: 'cat9500', distribution: 'cat9300', access: 'cat9200', firewall: 'ftd1150', wlc: 'cat9800-l' },
     wan:       { 'wan-edge': 'isr4331' },
     multisite: { spine: 'nxos-3232c',  leaf: 'nxos-93108tc', 'wan-edge': 'isr4331', firewall: 'ftd1150' },
     multicloud: { 'wan-edge': 'isr4331' },
@@ -136,7 +136,7 @@ const BUDGET_TIER_PREFS: Record<string, Partial<Record<UseCase, Record<string, s
   mid: {
     dc:        { spine: 'nxos-9336c',  leaf: 'nxos-93180yc', firewall: 'ftd1150' },
     gpu:       { spine: 'nxos-9336c',  leaf: 'nxos-93180yc' },
-    campus:    { distribution: 'cat9500', access: 'cat9200', firewall: 'ftd1150' },
+    campus:    { core: 'cat9500-32c', distribution: 'cat9500', access: 'cat9200', firewall: 'ftd1150' },
     wan:       { 'wan-edge': 'asr1002hx' },
     multisite: { spine: 'nxos-9336c',  leaf: 'nxos-93180yc', 'wan-edge': 'asr1002hx', firewall: 'ftd1150' },
     multicloud: { 'wan-edge': 'cat8300-edge' },
@@ -151,13 +151,13 @@ const BUDGET_VENDOR_OVERRIDES: Record<string, Record<string, Partial<Record<UseC
     'Arista': {
       dc:        { spine: 'arista-7060x',  leaf: 'arista-7020r' },
       gpu:       { spine: 'arista-7060x',  leaf: 'arista-7020r' },
-      campus:    { distribution: 'arista-750', access: 'arista-720xp' },
+      campus:    { core: 'arista-7050cx3', distribution: 'arista-750', access: 'arista-720xp', wlc: '', ap: 'arista-c460' },
       multisite: { spine: 'arista-7060x',  leaf: 'arista-7020r' },
     },
     'Juniper': {
       dc:        { spine: 'juniper-qfx10002', leaf: 'juniper-qfx5120' },
       gpu:       { spine: 'juniper-qfx10002', leaf: 'juniper-qfx5120' },
-      campus:    { distribution: 'juniper-ex4650', access: 'juniper-ex4400' },
+      campus:    { core: 'juniper-qfx5120-32c', distribution: 'juniper-ex4650', access: 'juniper-ex4400', wlc: '', ap: 'juniper-ap47' },
       wan:       { 'wan-edge': 'juniper-mx204' },
       multisite: { spine: 'juniper-qfx10002', leaf: 'juniper-qfx5120', 'wan-edge': 'juniper-mx204' },
     },
@@ -177,7 +177,7 @@ const BUDGET_VENDOR_OVERRIDES: Record<string, Record<string, Partial<Record<UseC
       multisite: { spine: 'dell-s5232f',  leaf: 'dell-n3248te' },
     },
     'HPE Aruba': {
-      campus:    { distribution: 'aruba-cx6400', access: 'aruba-cx6200' },
+      campus:    { core: 'aruba-cx8325-32c', distribution: 'aruba-cx6400', access: 'aruba-cx6200', wlc: '', ap: 'aruba-ap735' },
     },
     'Nokia': {
       dc:        { spine: 'nokia-srl-7250ixr', leaf: 'nokia-srl-7220d3' },
@@ -188,13 +188,13 @@ const BUDGET_VENDOR_OVERRIDES: Record<string, Record<string, Partial<Record<UseC
     'Arista': {
       dc:        { spine: 'arista-7060x',  leaf: 'arista-7050cx3' },
       gpu:       { spine: 'arista-7060x',  leaf: 'arista-7050cx3' },
-      campus:    { distribution: 'arista-750', access: 'arista-720xp' },
+      campus:    { core: 'arista-7050cx3', distribution: 'arista-750', access: 'arista-720xp', wlc: '', ap: 'arista-c460' },
       multisite: { spine: 'arista-7060x',  leaf: 'arista-7050cx3' },
     },
     'Juniper': {
       dc:        { spine: 'juniper-qfx5130', leaf: 'juniper-qfx5120' },
       gpu:       { spine: 'juniper-qfx5130', leaf: 'juniper-qfx5120' },
-      campus:    { distribution: 'juniper-ex4650', access: 'juniper-ex4400' },
+      campus:    { core: 'juniper-qfx5120-32c', distribution: 'juniper-ex4650', access: 'juniper-ex4400', wlc: '', ap: 'juniper-ap47' },
       wan:       { 'wan-edge': 'juniper-mx204' },
       multisite: { spine: 'juniper-qfx5130', leaf: 'juniper-qfx5120', 'wan-edge': 'juniper-mx204' },
     },
@@ -277,6 +277,8 @@ const ROLE_CODE: Record<string, string> = {
   'cloud-gw':         'CGW',
   'cloud-transit':    'CTGW',
   core:               'CORE',
+  wlc:                'WLC',
+  ap:                 'AP',
   'oran-cu':          'OCU',
   'oran-du':          'ODU',
   'oran-ru':          'ORU',
@@ -305,7 +307,7 @@ function rackLabel(idx: number): string {
   return alphaLabel(Math.floor(idx / 2))
 }
 
-const SEQUENTIAL_ROLES = new Set(['gpu-compute'])
+const SEQUENTIAL_ROLES = new Set(['gpu-compute', 'ap'])
 
 export function generateHostnames(devices: BOMDevice[], siteCode: string): BOMDevice[] {
   const site = (siteCode || 'SITE').toUpperCase().slice(0, 5)
@@ -325,6 +327,26 @@ export function generateHostnames(devices: BOMDevice[], siteCode: string): BOMDe
   })
 }
 
+/** Planning density for the AP count; a site survey sets the real one. */
+const ENDPOINTS_PER_AP = 30
+
+/** Below this many endpoints one distribution pair doubles as the core. */
+const COLLAPSED_CORE_MAX_ENDPOINTS = 200
+
+/**
+ * Whether a campus gets its own core pair (AQ14). The Step 2 choice wins;
+ * otherwise it is three-tier unless the site is small enough to collapse. More
+ * than one distribution pair needs a core whatever the size: nothing else
+ * joins the pairs but the firewalls.
+ */
+export function campusHasCore(d: { topology?: CampusTopology; budgetTier?: BudgetTier; scale: Scale; endpoints: number; distribution: number }): boolean {
+  if (d.topology === 'three-tier') return true
+  if (d.topology === 'collapsed') return false
+  if (d.distribution > 2) return true
+  if (d.budgetTier === 'smb') return false
+  return d.endpoints > 0 ? d.endpoints >= COLLAPSED_CORE_MAX_ENDPOINTS : d.scale !== 'small'
+}
+
 // ── Device list builder ───────────────────────────────────────────────────────
 
 export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'siteCode'> & {
@@ -334,6 +356,8 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   vendorPrefs?: string[]
   trafficPattern?: string
   firewallModel?: string
+  campusTopology?: CampusTopology
+  campusWireless?: CampusWireless
   overlayProtocols?: string[]
   numSites?: number
   budgetTier?: BudgetTier
@@ -349,7 +373,12 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   // Firewall needed when: medium/large scale OR intent explicitly includes N-S traffic
   const nsTraffic = state.trafficPattern === 'ns' || state.trafficPattern === 'both'
   const fwAllowed = prefs['firewall'] && state.firewallModel !== 'none'
-  const needFirewall = fwAllowed && (scale !== 'small' || nsTraffic)
+  // These designs always have a perimeter, as in the original design engine: the
+  // wizard exposes no scale control, so their default had no firewall (AQ14).
+  const needFirewall = fwAllowed && (scale !== 'small' || nsTraffic || ['campus', 'dc', 'multisite'].includes(useCase))
+
+  const withWireless = useCase === 'campus' && state.campusWireless !== 'none' && !!prefs.ap
+  const wirelessAps = (endpoints: number) => withWireless ? Math.max(2, Math.ceil(endpoints / ENDPOINTS_PER_AP)) : 0
 
   // Port-math: derive device counts from topology inputs when totalEndpoints > 0
   let scaleDef: RoleCounts
@@ -409,7 +438,8 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
       const accessSku = accessProdId ? PRODUCTS.find(p => p.id === accessProdId) : undefined
       const accessPorts = Math.max(1, (accessSku?.ports ?? 48) - (accessSku?.uplinks ?? 4))
 
-      const rawAccess = Math.ceil(endpointCount / accessPorts)
+      // Every access point takes a PoE port on an access switch (AQ15).
+      const rawAccess = Math.ceil((endpointCount + wirelessAps(endpointCount)) / accessPorts)
       const accessCount = rawAccess % 2 === 0 ? rawAccess : rawAccess + 1
 
       const distProdId = prefs['distribution']
@@ -494,6 +524,16 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   } else {
     scaleDef = (SCALE_DEFS[scale] ?? SCALE_DEFS.small)[useCase] ?? SCALE_DEFS.small.dc
     if (needFirewall && !scaleDef['firewall']) scaleDef = { ...scaleDef, firewall: 2 }
+  }
+
+  if (useCase === 'campus' && campusHasCore({ topology: state.campusTopology, budgetTier, scale, endpoints: endpointCount, distribution: scaleDef.distribution ?? 0 })) {
+    scaleDef = { core: 2, ...scaleDef }
+  }
+  if (withWireless) {
+    const aps = endpointCount > 0 ? wirelessAps(endpointCount) : 2 * (scaleDef.access ?? 0)
+    // No controller in the BOM where the vendor runs it in its cloud or on the
+    // firewall; `''` in the preference map says so.
+    scaleDef = { ...scaleDef, ...(prefs.wlc ? { wlc: 2 } : {}), ap: aps }
   }
 
   const devices: BOMDevice[] = []
@@ -651,6 +691,8 @@ export function buildBOM(state: Pick<AppState, 'useCase' | 'scale' | 'siteCode'>
   vendorPrefs?: string[]
   trafficPattern?: string
   firewallModel?: string
+  campusTopology?: CampusTopology
+  campusWireless?: CampusWireless
   overlayProtocols?: string[]
   numSites?: number
   budgetTier?: BudgetTier
@@ -731,6 +773,8 @@ const ROLE_DEFAULT_POWER_W: Record<string, number> = {
   'wan-edge': 300,
   'sdwan-controller': 300,
   firewall: 800,
+  wlc: 400,
+  ap: 25,
   'cloud-gw': 0,
   'cloud-transit': 0,
   'oran-cu': 800,
@@ -760,6 +804,7 @@ function rackUnitsFor(subLayer: string): number {
     case 'oran-du':
     case 'oran-core':
       return 2 // COTS servers — 2RU
+    case 'ap': // ceiling-mounted
     case 'oran-ru':
       return 0 // mast-mounted radio — not racked
     case 'oran-timing':
@@ -922,7 +967,7 @@ export const MEDIUM_LABEL: Record<FibreMedium, string> = {
 }
 
 interface CableSpec {
-  type: 'DAC' | 'AOC' | 'LC-LC' | 'MPO'
+  type: 'DAC' | 'AOC' | 'LC-LC' | 'MPO' | 'Cat6A'
   medium: FibreMedium
   maxDist: number
   speeds: string[]
@@ -945,6 +990,9 @@ const CABLE_SPECS: CableSpec[] = [
   { type: 'LC-LC', medium: 'mmf',    maxDist: 300,   speeds: ['1G','10G','25G','100G'],       unitCost: 15,  costPerM: 0.5 },
   { type: 'LC-LC', medium: 'smf',    maxDist: 10000, speeds: ['1G','10G','25G','40G','100G'], unitCost: 18,  costPerM: 0.6 },
 ]
+
+/** Structured copper for access points and the controllers' RJ45 redundancy port. */
+const CAT6A: CableSpec = { type: 'Cat6A', medium: 'copper', maxDist: 90, speeds: ['1G', '10G'], unitCost: 6, costPerM: 0.6 }
 
 const CABLE_PRIORITY: Record<string, number> = { DAC: 0, AOC: 1, MPO: 2, 'LC-LC': 3 }
 
@@ -1002,17 +1050,22 @@ function linkSpeed(
  * `uplinkSpeed` — not its host-port `speed` — sets the link rate.
  */
 const LAYER_CONNECTS: Array<{
-  from: string; to: string; key: string; uplinkSide?: 'from' | 'to'
+  from: string; to: string; key: string; uplinkSide?: 'from' | 'to'; unlessLayer?: string
 }> = [
   { from: 'spine',        to: 'leaf',         key: 'spine-leaf',  uplinkSide: 'to'   },
   { from: 'leaf',         to: 'gpu-compute',  key: 'spine-leaf'  },
   { from: 'core',         to: 'distribution', key: 'core-dist',   uplinkSide: 'to'   },
   { from: 'distribution', to: 'access',       key: 'dist-access', uplinkSide: 'to'   },
+  { from: 'distribution', to: 'wlc',          key: 'campus-services' },
+  { from: 'access',       to: 'ap',           key: 'access-ap'   },
+  { from: 'wlc',          to: 'wlc',          key: 'wlc-rp'      },
   // A WAN edge reaches the fabric/campus core on its dedicated uplink PIM,
   // not its host ports (AA4) — otherwise the DCI is rated at the access speed.
   { from: 'wan-edge',     to: 'distribution', key: 'wan-edge', uplinkSide: 'from' },
   { from: 'wan-edge',     to: 'spine',        key: 'wan-edge', uplinkSide: 'from' },
-  { from: 'firewall',     to: 'distribution', key: 'wan-edge'    },
+  { from: 'firewall',     to: 'core',         key: 'wan-edge'    },
+  // Only where there is no core: the firewalls land on one tier, once (AQ14).
+  { from: 'firewall',     to: 'distribution', key: 'wan-edge', unlessLayer: 'core' },
   // Z3: the firewall lands on the BORDER LEAVES, not the spines. An eBGP spine
   // is not a VTEP and carries no tenant VRF, so it had nothing to route the
   // firewall's traffic into — the handoff was architecturally impossible.
@@ -1035,6 +1088,9 @@ export const LAYER_ADJACENCY: ReadonlyArray<{ from: string; to: string }> = LAYE
 
 /** Default run lengths for the link keys the wizard does not expose. */
 const EXTRA_LINK_DISTANCES: Record<string, number> = {
+  'campus-services': 20,    // controllers sit with the distribution pair
+  'access-ap':      50,     // horizontal copper, 90 m at most
+  'wlc-rp':         3,
   'oran-fronthaul': 300,    // RU → cell-site switch, typically <1 km
   'oran-midhaul':   2000,   // cell site → aggregation
   'oran-backhaul':  10000,  // aggregation → regional core
@@ -1059,6 +1115,7 @@ export function buildCabling(
     const froms = byLayer[conn.from] ?? []
     const tos   = byLayer[conn.to]   ?? []
     if (!froms.length || !tos.length) continue
+    if (conn.unlessLayer && byLayer[conn.unlessLayer]?.length) continue
 
     const distM  = linkDistances[conn.key] ?? EXTRA_LINK_DISTANCES[conn.key] ?? 5
     // A link runs at the slower end's speed (Z2) — not the `from` device's.
@@ -1066,7 +1123,7 @@ export function buildCabling(
       froms[0], tos[0],
       conn.uplinkSide === 'from', conn.uplinkSide === 'to',
     )
-    const cable  = selectCable(distM, speed)
+    const cable  = conn.to === 'ap' || conn.key === 'wlc-rp' || (conn.to === 'wlc' && /-L-C$/.test(tos[0].model)) ? CAT6A : selectCable(distM, speed)
 
     // Spine-leaf: each leaf has leafUplinks cables to spines (capped at
     // actual physical ports). Other tiers: full mesh.
@@ -1096,6 +1153,12 @@ export function buildCabling(
       const downstream = Math.max(froms.length, tos.length)
       const upstream = Math.min(froms.length, tos.length)
       qty = downstream * Math.min(2, Math.max(1, upstream))
+    } else if (conn.to === 'ap') {
+      qty = tos.length
+    } else if (conn.to === 'wlc') {
+      if (conn.from === 'wlc' && tos.length < 2) continue
+      // Two-member LACP bundle per controller; one RP cable per pair.
+      qty = conn.from === 'wlc' ? 1 : wlcLinks(devices).reduce((n, l) => n + l.pairs.length, 0)
     } else if (conn.from === 'distribution' && conn.to === 'access') {
       // Two uplinks per access switch, to its own pair (AQ13) — not one to
       // every distribution switch, which billed 8 where the config has 2.
@@ -1131,7 +1194,7 @@ export function buildCabling(
   // multihome with EVPN ESI (no peer-link by design), and several other
   // leaf/distribution generators configure none — yet every leaf and
   // distribution pair was billed two peer-link cables regardless.
-  const PEER_LINK_LAYERS = ['leaf', 'distribution'] as const
+  const PEER_LINK_LAYERS = ['leaf', 'distribution', 'core'] as const
   for (const layer of PEER_LINK_LAYERS) {
     const devs = (byLayer[layer] ?? []).filter(d => peerLinkPorts(d).length > 0)
     const pairs = Math.floor(devs.length / 2)
@@ -1408,6 +1471,22 @@ export function validateBOM(
     if (blocks.length > 1 && !devices.some(d => d.subLayer === 'core')) {
       issues.push({ severity: 'warning', category: 'capacity',
         message: `${blocks.length} distribution pairs are joined only through the firewalls. Each switch has a routed core uplink configured, but this BOM contains no core switches: add a core for traffic between them.` })
+    }
+  }
+
+  if (uc === 'campus') {
+    // A QSFP28 core has no 1G/10G ports (AQ14): 10G needs an adapter, 1G does not fit.
+    const { role, peers } = handoffPeers(devices, 'campus')
+    const fw = devices.find(d => d.subLayer === 'firewall')
+    if (role === 'core' && fw && speedGbps(peers[0].speed) >= 100 && speedGbps(fw.speed) < 40) {
+      issues.push({ severity: speedGbps(fw.speed) < 10 ? 'warning' : 'info', category: 'capacity',
+        message: `${fw.model} has ${fw.speed} ports and the core ${peers[0].model} has QSFP28 ports. ${speedGbps(fw.speed) < 10 ? 'Choose a firewall with 10G or faster ports, or a core with SFP ports.' : 'Order a QSFP-to-SFP+ adapter for each firewall link.'}` })
+    }
+    const wl = wirelessControl(devices)
+    if (wl) {
+      const n = devices.filter(d => d.subLayer === 'ap').length
+      issues.push({ severity: 'info', category: 'capacity',
+        message: `${n} access points, one per ${ENDPOINTS_PER_AP} endpoints: a planning figure. A site survey sets the real count and placement. Control: ${wl.label}${wl.mode === 'cloud' ? '; no controller hardware, and the per-AP subscription is not in this BOM' : ''}.` })
     }
   }
 
