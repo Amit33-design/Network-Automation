@@ -25,7 +25,7 @@ export function codeOnlyConfigs(configs: Record<string, string>): Record<string,
 }
 
 /** The storage blocks' own names (G-A11 / Q7) — not the word "storage" anywhere. */
-const RE_STORAGE = /STORAGE-(?:ISCSI|NVMEOF|FCOE|PFC|DSCP)|\bvsan \d+/
+const RE_STORAGE = /STORAGE-(?:ISCSI|NVMEOF|TCP)/
 
 /** Facts for every device that has a config. */
 export function designFacts(devices: BOMDevice[], configs: Record<string, string>): Map<string, DeviceFacts> {
@@ -75,7 +75,7 @@ export function nodeFeatures(dev: BOMDevice, cfg: string, f: DeviceFacts | undef
   const fh = dev.subLayer === 'distribution' ? fhrpKind(cfg) : undefined
   if (fh) out.push(fh)
   if (/^\s*(ipv6 address|.*family inet6 address|nv set interface \S+ ip address [0-9a-f:]+\/|.*ipv6-unicast)/m.test(cfg)) out.push('IPv6 dual-stack')
-  if (RE_STORAGE.test(cfg) && dev.subLayer === 'leaf') out.push('Storage lossless class')
+  if (RE_STORAGE.test(cfg) && dev.subLayer === 'leaf') out.push('Storage QoS')
   if (/dot1x|authentication port-control|802\.1X/i.test(cfg) && dev.subLayer === 'access') out.push('802.1X')
   if (/high-availability|chassis cluster|config system ha|failover/i.test(cfg) && dev.subLayer === 'firewall') out.push('HA cluster')
   if (border) out.push('Firewall handoff (border leaf)')
@@ -154,7 +154,7 @@ export function tierCaption(
       if (pt) parts.push(`${pt} multihoming`)
       if (has('pfc')) parts.push('RoCEv2 PFC/ECN')
       if (tier.some(d => featuresOf(d, configs, facts).includes('IPv6 dual-stack'))) parts.push('IPv6 dual-stack')
-      if (RE_STORAGE.test(text)) parts.push('storage lossless class')
+      if (RE_STORAGE.test(text)) parts.push('storage QoS')
       break
     }
     case 'distribution': {

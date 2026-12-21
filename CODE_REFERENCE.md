@@ -698,25 +698,15 @@ JWT, optional `/api/auth/totp-verify` MFA step) and **local demo profiles**
   SKUs `ASR 9904` + `NCS 540` added to `lib/products.ts`. Tests: 9 in the
   `Gap G-A9` describe block of `test/configgen.test.ts`.
 
-### Storage Networking Blocks (NVMe-oF / FCoE / iSCSI) — *added 2026-06-18, gap G-A11*
-- **`nxosStorageBlock(appTypes): string`** — NX-OS storage networking config,
-  gated on `appTypes.includes('storage')`. Emits: FCoE feature + VSAN 100 +
-  vfc1 interface, VLAN 200 (STORAGE-FCOE), VLAN 201 (STORAGE-ISCSI) with SVI,
-  VLAN 202 (STORAGE-NVMEOF/RoCEv2) with SVI, storage QoS class-maps
-  (CM-STORAGE-FCOE cos 6, CM-STORAGE-ISCSI via ACL-ISCSI port 3260),
-  policy-maps (PM-STORAGE-CLASSIFY, PM-STORAGE-QUEUING with priority level 1
-  at 20% BW for storage), jumbo MTU 9216, FIP snooping (`fcoe fcmap 0E:FC:00`).
-  All IPs use `<CHANGE-ME-*>` placeholders.
-- **`aristaStorageBlock(appTypes): string`** — Arista EOS storage config,
-  gated on `appTypes.includes('storage')`. Emits: VLAN 201 (iSCSI) + VLAN 202
-  (NVMe-oF) with SVIs, ACL-ISCSI for port 3260, QoS class-map + policy-map,
-  PFC priority 6 no-drop, jumbo MTU 9214. **No FCoE** (not natively supported
-  on Arista).
-- **Wiring**: `nxosLeafConfig` and `aristaLeafConfig` accept `appTypes`
-  parameter (default `[]`); `generateConfig` dispatch passes `appTypes`
-  through for Cisco and Arista leaf roles.
-- **Tests**: 19 tests in `test/storage.test.ts` covering NX-OS and Arista
-  with/without storage appType, co-existence with GPU QoS.
+### Storage networking + lossless QoS (G-A11, reworked in AQ8)
+- **`FABRIC_QOS`** (exported) — RoCE DSCP 26, CNP 48, TCP storage 18; one plan for every vendor.
+- **`qosPortMax(dev, allDevices)`** — last port the lossless policy covers: host block AND fabric uplinks.
+- **`nxosStorageBlock` / `aristaStorageBlock(appTypes)`** — VLAN 201 (iSCSI) / 202 (NVMe-oF) + SVIs only.
+  Their QoS is in `nxosGpuQoS` / `aristaGpuQoS(dev, storage, allDevices)`: NVMe/RoCE shares the
+  RoCE no-drop class; iSCSI and NVMe/TCP get a guaranteed share + ECN, no PFC.
+- **`arubaRoceBlock(dev, storage, allDevices)`** — AOS-CX lossless pool, PFC priority 3, ECN threshold profile.
+- Nokia SR Linux and Extreme EXOS have no lossless generator (AQ10); V-09 fails those designs.
+- Validator **`fabricPortsWithoutPfc()`** — V-09 also fails a device whose PFC port range stops short of a fabric link.
 
 ### Private 5G / O-RAN (`oran` use case) — *added 2026-06-18, gap G-A10*
 - **New `UseCase` value** `'oran'` (`types/index.ts`) wired end-to-end:
@@ -827,7 +817,7 @@ JWT, optional `/api/auth/totp-verify` MFA step) and **local demo profiles**
   `protoFeatures` — Enterprise Upgrade A6)* — the big if/else dispatcher by
   `(dev.vendor, dev.subLayer)`. `needsRoce = needsLosslessFabric(useCase,
   appTypes)` (AQ6, exported): lossless RoCEv2 QoS on every GPU design, and on
-  any other design only when the `hpc` app type ("HPC / AI") is selected — for
+  any other design only when the `hpc` or `storage` app type is selected — for
   every vendor alike, never inferred from the vendor. The validator's V-09 and
   the backend's `roce_enabled` use the same rule. Cisco `distribution`/`access` →
   `iosxeCampusConfig(dev, idx, appTypes)`. Arista `distribution`/`access` →

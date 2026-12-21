@@ -36,4 +36,9 @@ def test_gpu_is_always_lossless():
 
 
 def test_other_app_types_do_not_trigger_lossless():
-    assert _ctx("dc", ["Cisco"], ["storage", "voice"])["roce_enabled"] is False
+    assert _ctx("dc", ["Cisco"], ["voice", "video"])["roce_enabled"] is False
+
+
+def test_storage_makes_a_dc_lossless():
+    # AQ8 — NVMe/RoCE is RDMA.
+    assert _ctx("dc", ["Cisco"], ["storage"])["roce_enabled"] is True

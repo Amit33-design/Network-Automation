@@ -189,7 +189,7 @@ line vty 0 15
 
 // ── NX-OS Spine ───────────────────────────────────────────────────────────────
 
-function nxosSpineConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = []): string {
+function nxosSpineConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = [], storage = false): string {
   idx = roleIndex(dev, allDevices, idx)
   const spineAsn = 65000
   const routerId = roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
@@ -212,7 +212,7 @@ function nxosSpineConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices
 
   // GPU fabric: ECN + DCQCN + PFC lossless queuing.
   // Non-GPU: standard 4-class DSCP queuing.
-  const qosBlock = isGpu ? nxosGpuQoS(dev) : nxosStdQoS()
+  const qosBlock = isGpu ? nxosGpuQoS(dev, storage, allDevices) : nxosStdQoS()
 
   return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
@@ -1140,6 +1140,17 @@ export function fabricPort(dev: BOMDevice, role: 'spine' | 'leaf', ifIndex: numb
 }
 
 /**
+ * Highest port the lossless QoS policy must cover (AQ8): the host block AND the
+ * fabric uplinks. `dev.ports` counts host ports only, so on a SKU with a
+ * dedicated uplink block (93180YC-FX: 1-48 + 49-54) a `1-${ports}` range left
+ * PFC off every uplink and the fabric dropped RoCE under congestion.
+ */
+function qosPortMax(dev: BOMDevice, allDevices: BOMDevice[]): number {
+  const role = dev.subLayer === 'spine' ? 'spine' as const : 'leaf' as const
+  return Math.max(dev.ports || 32, ...closFabricLinks(role, dev, allDevices).map(l => fabricPort(dev, role, l.ifIndex).n))
+}
+
+/**
  * The two peer-link member interfaces of an HA pair member, or `[]` when this
  * vendor/tier builds no peer-link (AP2). One decision shared by the renderers,
  * the BOM (which bills peer-link cables only where a peer-link is configured)
@@ -1481,6 +1492,7 @@ function campusMgmtIp(dev: BOMDevice, allDevices: BOMDevice[], idx: number): str
 // ── NX-OS Leaf ────────────────────────────────────────────────────────────────
 
 function nxosLeafConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = [], isMultisite = false, appTypes: AppType[] = []): string {
+  const storage = appTypes.includes('storage')
   idx = roleIndex(dev, allDevices, idx)
   // Z5/M-6: PAIR-based ASN — both vPC members share one AS (parity with the
   // Arista Y4 fix). With different ASNs the pair's shared anycast VTEP is
@@ -1506,7 +1518,7 @@ function nxosLeafConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices:
   const isisNet  = `49.0001.0102.5501.${String(idx + 1).padStart(4, '0')}.00`
   const ipv6Underlay = protoFeatures.includes('IPv6 Dual-Stack')
   const routerIdV6 = `fd00:255:2::${idx + 1}`
-  const qosBlock = isGpu ? nxosGpuQoS(dev) : nxosStdQoS()
+  const qosBlock = isGpu ? nxosGpuQoS(dev, storage, allDevices) : nxosStdQoS()
   const fabricLinks = renderNxosFabricLinks('leaf', dev, allDevices, ipv6Underlay)
   // Z3 — north-south handoff. The firewall used to attach to the SPINES, which
   // have no tenant VRF and are not VTEPs, so nothing could route into TENANT-A
@@ -1841,31 +1853,33 @@ ${nxosStorageBlock(appTypes)}`
 
 // ── Storage networking blocks (G-A11) ────────────────────────────────────────
 
+/**
+ * Fabric QoS code points, one plan for every vendor (AQ8).
+ *
+ * NVMe/RoCE *is* RoCEv2, so storage shares the RoCE no-drop class. It used to
+ * have its own "priority 6" no-drop class on DSCP 48 — but CS6 is what
+ * routing protocols and CNPs are marked with, so IS-IS, BGP and the congestion
+ * notifications themselves were eligible to be paused; and only one
+ * network-qos policy can be attached, so with RoCE present it did nothing.
+ * TCP storage (iSCSI, NVMe/TCP) recovers from loss itself: it gets a
+ * guaranteed share and ECN, not PFC.
+ */
+export const FABRIC_QOS = { roceDscp: 26, cnpDscp: 48, storageTcpDscp: 18 } as const
+
+/** TCP ports of the storage protocols: iSCSI, NVMe/TCP I/O, NVMe/TCP discovery. */
+const STORAGE_TCP_PORTS = [3260, 4420, 8009] as const
+
+const storageAcl = (name: string) => `ip access-list ${name}
+${STORAGE_TCP_PORTS.flatMap(p => [`  permit tcp any any eq ${p}`, `  permit tcp any eq ${p} any`]).join('\n')}`
+
 function nxosStorageBlock(appTypes: AppType[]): string {
   if (!appTypes.includes('storage')) return ''
   return `
-! ── STORAGE NETWORKING (NVMe-oF / FCoE / iSCSI) ─────────────────────────────
-! Enables lossless Ethernet for storage protocols. Priority 6 = storage class,
-! no-drop via PFC. FCoE requires FIP snooping; NVMe-oF rides RoCEv2 (priority 3).
+! ── STORAGE NETWORKING (NVMe-oF / iSCSI) ────────────────────────────────────
+! QoS for these VLANs is in the fabric QoS section: NVMe/RoCE uses the RoCE
+! no-drop class, iSCSI and NVMe/TCP a guaranteed-bandwidth class. FCoE is not
+! generated: on Nexus 9000 it is a separate design (feature-set fcoe-npv).
 !
-feature fcoe
-feature lldp
-!
-! ── FCoE VLANs and VSANs ────────────────────────────────────────────────────
-vlan 200
-  name STORAGE-FCOE
-  fcoe vsan 100
-!
-vsan database
-  vsan 100 name STORAGE-VSAN
-  vsan 100 interface vfc1
-!
-interface vfc1
-  bind interface Ethernet1/48
-  switchport trunk allowed vsan 100
-  no shutdown
-!
-! ── iSCSI VLAN ───────────────────────────────────────────────────────────────
 vlan 201
   name STORAGE-ISCSI
 !
@@ -1875,7 +1889,6 @@ interface Vlan201
   no shutdown
   mtu 9216
 !
-! ── NVMe-oF / RoCEv2 VLAN ───────────────────────────────────────────────────
 vlan 202
   name STORAGE-NVMEOF
 !
@@ -1885,37 +1898,7 @@ interface Vlan202
   no shutdown
   mtu 9216
 !
-! ── Storage QoS — PFC no-drop for priority 6 (FCoE/NVMe-oF) ─────────────────
-class-map type qos match-any CM-STORAGE-FCOE
-  match cos 6
-class-map type qos match-any CM-STORAGE-ISCSI
-  match access-group name ACL-ISCSI
-!
-ip access-list ACL-ISCSI
-  permit tcp any any eq 3260
-  permit tcp any eq 3260 any
-!
-policy-map type qos PM-STORAGE-CLASSIFY
-  class CM-STORAGE-FCOE
-    set qos-group 6
-  class CM-STORAGE-ISCSI
-    set qos-group 5
-!
-policy-map type queuing PM-STORAGE-QUEUING
-  class type queuing c-out-q6
-    priority level 1
-    bandwidth percent 20
-  class type queuing c-out-q5
-    bandwidth percent 15
-  class type queuing c-out-q-default
-    bandwidth remaining percent 100
-!
-! ── Jumbo MTU for storage interfaces ─────────────────────────────────────────
 system jumbomtu 9216
-!
-! ── FIP snooping (FCoE fabric provisioning) ──────────────────────────────────
-feature fip-snooping
-fcoe fcmap 0E:FC:00
 `
 }
 
@@ -1923,10 +1906,9 @@ function aristaStorageBlock(appTypes: AppType[]): string {
   if (!appTypes.includes('storage')) return ''
   return `
 ! ── STORAGE NETWORKING (NVMe-oF / iSCSI) ────────────────────────────────────
-! Arista supports NVMe-oF via RoCEv2 and iSCSI; FCoE is not supported natively.
-! Priority 6 = storage lossless class via PFC.
+! QoS for these VLANs is in the fabric QoS section: NVMe/RoCE uses the RoCE
+! no-drop class, iSCSI and NVMe/TCP a guaranteed-bandwidth class.
 !
-! ── iSCSI VLAN ───────────────────────────────────────────────────────────────
 vlan 201
   name STORAGE-ISCSI
 !
@@ -1936,7 +1918,6 @@ interface Vlan201
   mtu 9214
   no shutdown
 !
-! ── NVMe-oF / RoCEv2 VLAN ───────────────────────────────────────────────────
 vlan 202
   name STORAGE-NVMEOF
 !
@@ -1946,22 +1927,6 @@ interface Vlan202
   mtu 9214
   no shutdown
 !
-! ── Storage QoS — lossless for priority 6 ────────────────────────────────────
-ip access-list ACL-ISCSI
-  permit tcp any any eq 3260
-  permit tcp any eq 3260 any
-!
-class-map type qos CM-STORAGE-ISCSI
-  match ip access-group ACL-ISCSI
-!
-policy-map type quality-of-service PM-STORAGE
-  class CM-STORAGE-ISCSI
-    set traffic-class 5
-!
-priority-flow-control priority 6 no-drop
-!
-! ── Jumbo MTU ────────────────────────────────────────────────────────────────
-system mtu jumbo 9214
 `
 }
 
@@ -1978,13 +1943,6 @@ class-map type qos match-any CM-CRITICAL
 class-map type qos match-any CM-BULK
   match dscp af11 af12 cs1
 !
-class-map type queuing CM-VOICE-Q
-  match qos-group 6
-class-map type queuing CM-VIDEO-Q
-  match qos-group 5
-class-map type queuing CM-CRITICAL-Q
-  match qos-group 4
-!
 policy-map type qos PM-INGRESS-CLASSIFY
   class CM-VOICE
     set qos-group 6
@@ -1996,15 +1954,14 @@ policy-map type qos PM-INGRESS-CLASSIFY
     set qos-group 0
 !
 policy-map type queuing PM-EGRESS-QUEUING
-  class type queuing CM-VOICE-Q
-    priority percent 15
-  class type queuing CM-VIDEO-Q
-    bandwidth percent 20
-  class type queuing CM-CRITICAL-Q
-    bandwidth percent 30
-  class type queuing class-default
-    bandwidth percent 35
-    random-detect dscp-based
+  class type queuing c-out-8q-q6
+    priority level 1
+  class type queuing c-out-8q-q5
+    bandwidth remaining percent 25
+  class type queuing c-out-8q-q4
+    bandwidth remaining percent 35
+  class type queuing c-out-8q-q-default
+    bandwidth remaining percent 40
 !
 ! Z5/M-5: the routed fabric ports set MTU per-interface, but the L2 paths —
 ! the vPC peer-link and the server access ports — inherit the system default
@@ -2031,25 +1988,34 @@ system qos
  * network-qos (not a command there) and enabled FabricPath forwarding mode on
  * a VXLAN/IS-IS fabric.
  */
-function nxosGpuQoS(dev: BOMDevice): string {
-  const ports = dev.ports || 32
+function nxosGpuQoS(dev: BOMDevice, storage = false, allDevices: BOMDevice[] = []): string {
+  const ports = qosPortMax(dev, allDevices)
+  const leaf = dev.subLayer === 'leaf'
   return `! ── QoS — GPU/RoCEv2 lossless fabric (PFC + ECN/DCQCN) ─────────────────────
-!   DSCP 26 (RoCEv2 data) → qos-group 3 → PFC priority 3, no-drop, ECN-marked
+!   DSCP 26 (RoCEv2 data${storage ? ', NVMe/RoCE' : ''}) → qos-group 3 → PFC priority 3, no-drop, ECN-marked
 !   DSCP 48 (CNP)         → qos-group 7 → strict priority, so congestion
-!                                          notifications are never queued
+!                                          notifications are never queued${storage ? `
+!   DSCP 18 (iSCSI, NVMe/TCP) → qos-group 4 → guaranteed share + ECN, no PFC` : ''}
 !   everything else       → qos-group 0 (lossy)
 !
 class-map type qos match-all CM-ROCE
   match dscp 26
 class-map type qos match-all CM-CNP
   match dscp 48
+${storage ? `${leaf ? `! The leaf marks TCP storage at the edge; the spines then match on DSCP.
+${storageAcl('ACL-STORAGE-TCP')}
 !
+` : ''}class-map type qos match-any CM-STORAGE-TCP
+${leaf ? '  match access-group name ACL-STORAGE-TCP\n' : ''}  match dscp ${FABRIC_QOS.storageTcpDscp}
+` : ''}!
 policy-map type qos PM-INGRESS-CLASSIFY
   class CM-ROCE
     set qos-group 3
   class CM-CNP
     set qos-group 7
-  class class-default
+${storage ? `  class CM-STORAGE-TCP
+    set qos-group 4
+${leaf ? `    set dscp ${FABRIC_QOS.storageTcpDscp}\n` : ''}` : ''}  class class-default
     set qos-group 0
 !
 ! Egress queuing — system queue classes. ECN marks the RDMA queue itself:
@@ -2061,8 +2027,11 @@ policy-map type queuing PM-EGRESS-QUEUING
   class type queuing c-out-8q-q3
     bandwidth remaining percent 60
     random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn
-  class type queuing c-out-8q-q-default
-    bandwidth remaining percent 40
+${storage ? `  class type queuing c-out-8q-q4
+    bandwidth remaining percent 20
+    random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn
+` : ''}  class type queuing c-out-8q-q-default
+    bandwidth remaining percent ${storage ? 20 : 40}
 !
 policy-map type network-qos PM-PFC-LOSSLESS
   class type network-qos c-8q-nq3
@@ -2082,7 +2051,12 @@ priority-flow-control watch-dog-interval on
 ! PFC is negotiated per port; hosts rarely speak DCBX, so it is forced on.
 interface Ethernet1/1-${ports}
   priority-flow-control mode on
-  service-policy type qos input PM-INGRESS-CLASSIFY`
+  service-policy type qos input PM-INGRESS-CLASSIFY${leaf ? `
+!
+! Traffic leaving a VXLAN tunnel is classified on the NVE, not on the uplink:
+! without this, decapsulated RoCE lands in the lossy default queue.
+interface nve1
+  service-policy type qos input PM-INGRESS-CLASSIFY` : ''}`
 }
 
 // ── Arista EOS ────────────────────────────────────────────────────────────────
@@ -2138,7 +2112,7 @@ interface Management1
 ip route vrf MGMT 0.0.0.0/0 <CHANGE-ME-oob-gateway>`
 }
 
-function aristaSpineConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = []): string {
+function aristaSpineConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = [], storage = false): string {
   idx = roleIndex(dev, allDevices, idx)
   const asn      = 65000
   const routerId = roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
@@ -2147,7 +2121,7 @@ function aristaSpineConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevic
   const isisNet  = `0101.0255.${String(idx + 1).padStart(4, '0')}`
   const ipv6Underlay = protoFeatures.includes('IPv6 Dual-Stack')
   const routerIdV6 = `fd00:255:1::${idx + 1}`
-  const qos      = isGpu ? aristaGpuQoS(dev) : ''
+  const qos      = isGpu ? aristaGpuQoS(dev, storage, allDevices) : ''
   const fabricLinks = renderAristaFabricLinks('spine', dev, allDevices, ipv6Underlay)
   // Z3: firewall handoff moved to the border leaves (a spine has no tenant VRF).
   const fwHandoffBlock = ''
@@ -2242,6 +2216,7 @@ EOF
 }
 
 function aristaLeafConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = [], isMultisite = false, appTypes: AppType[] = []): string {
+  const storage = appTypes.includes('storage')
   idx = roleIndex(dev, allDevices, idx)
   const { pairId, isPrimary, peerHostname, domainId } = haPairInfo(dev, idx, allDevices)
   // EOS/AVD practice: an MLAG pair shares ONE ASN (Y4/A-M2) — with per-device
@@ -2264,7 +2239,7 @@ function aristaLeafConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevice
   const isisNet  = `0102.5500.${String(idx + 1).padStart(4, '0')}`
   const ipv6Underlay = protoFeatures.includes('IPv6 Dual-Stack')
   const routerIdV6 = `fd00:255:2::${idx + 1}`
-  const qos      = isGpu ? aristaGpuQoS(dev) : ''
+  const qos      = isGpu ? aristaGpuQoS(dev, storage, allDevices) : ''
   const fabricLinks = renderAristaFabricLinks('leaf', dev, allDevices, ipv6Underlay)
   // Real spine peers from the fabric (spine lo0 10.255.1.(i+1), ASN 65000).
   // Host/server ports: the access block below the uplinks + peer-link members
@@ -2507,15 +2482,29 @@ daemon TerminAttr
  * `priority-flow-control` and per-queue `random-detect ecn`, applied to ports
  * with `service-profile`.
  */
-function aristaGpuQoS(dev: BOMDevice): string {
-  const ports = dev.ports || 32
+function aristaGpuQoS(dev: BOMDevice, storage = false, allDevices: BOMDevice[] = []): string {
+  const ports = qosPortMax(dev, allDevices)
+  const markTcp = storage && dev.subLayer === 'leaf'
   return `! ── QoS — GPU/RoCEv2 lossless fabric (PFC + ECN/DCQCN) ─────────────────────
 !   DSCP 26 (RoCEv2 data) → TC3 → PFC priority 3, no-drop, ECN-marked
 !   DSCP 48 (CNP)         → TC6 → strict priority
 qos map dscp 26 to traffic-class 3
 qos map dscp 48 to traffic-class 6
+${storage ? `! iSCSI and NVMe/TCP → TC5: guaranteed share + ECN, no PFC
+qos map dscp ${FABRIC_QOS.storageTcpDscp} to traffic-class 5
+` : ''}!
+${markTcp ? `! The leaf marks TCP storage at the edge; the spines then match on DSCP.
+${storageAcl('ACL-STORAGE-TCP')}
 !
-qos profile GPU-LOSSLESS
+class-map type qos match-any CM-STORAGE-TCP
+   match ip access-group ACL-STORAGE-TCP
+!
+policy-map type quality-of-service PM-STORAGE-MARK
+   class CM-STORAGE-TCP
+      set dscp ${FABRIC_QOS.storageTcpDscp}
+      set traffic-class 5
+!
+` : ''}qos profile GPU-LOSSLESS
    qos trust dscp
    priority-flow-control on
    priority-flow-control priority 3 no-drop
@@ -2523,13 +2512,16 @@ qos profile GPU-LOSSLESS
    tx-queue 3
       bandwidth percent 60
       random-detect ecn minimum-threshold 150 kbytes maximum-threshold 3000 kbytes max-mark-probability 10
-   tx-queue 6
+${storage ? `   tx-queue 5
+      bandwidth percent 20
+      random-detect ecn minimum-threshold 150 kbytes maximum-threshold 3000 kbytes max-mark-probability 10
+` : ''}   tx-queue 6
       priority strict
 !
 priority-flow-control pause watchdog default timeout 0.2
 !
 interface ${aristaIf(dev, 1)}-${ports}
-   service-profile GPU-LOSSLESS`
+   service-profile GPU-LOSSLESS${markTcp ? '\n   service-policy type qos input PM-STORAGE-MARK' : ''}`
 }
 
 // ── Juniper QFX ───────────────────────────────────────────────────────────────
@@ -2538,32 +2530,47 @@ interface ${aristaIf(dev, 1)}-${ports}
 // no-loss forwarding class (priority 3 / DSCP 26), ECN via WRED drop-profile,
 // and a guaranteed-bandwidth scheduler. Mirrors the NX-OS/Arista lossless
 // intent so a Juniper GPU fabric passes validator V-09 and is deployable.
-function juniperRoceBlock(): string {
+function juniperRoceBlock(storage = false, leaf = false): string {
+  const ports = leaf ? ['et-*', 'xe-*'] : ['et-*']
   return `
 !
 # ── RoCEv2 / DCB lossless fabric (PFC pri-3 no-drop · ECN · DCQCN) ──────────
+# 'import default' keeps CS6 (IS-IS, BGP, CNP) in network-control: a custom
+# classifier without it sends every unlisted code point to best-effort.
 set class-of-service forwarding-classes class RDMA queue-num 3 no-loss
-set class-of-service forwarding-classes class STORAGE queue-num 5 no-loss
+set class-of-service classifiers dscp RDMA-DSCP import default
 set class-of-service classifiers dscp RDMA-DSCP forwarding-class RDMA loss-priority low code-points 011010
 set class-of-service congestion-notification-profile RDMA-PFC input dscp code-point 011010 pfc
 set class-of-service drop-profiles ECN-WRED interpolate fill-level [ 70 90 ] drop-probability [ 0 100 ]
 set class-of-service schedulers RDMA-SCHED transmit-rate percent 60
 set class-of-service schedulers RDMA-SCHED explicit-congestion-notification
 set class-of-service schedulers RDMA-SCHED drop-profile-map loss-priority low protocol any drop-profile ECN-WRED
+set class-of-service schedulers NC-SCHED priority strict-high
+set class-of-service schedulers BE-SCHED transmit-rate percent ${storage ? 20 : 40}
 set class-of-service scheduler-maps RDMA-MAP forwarding-class RDMA scheduler RDMA-SCHED
-set class-of-service interfaces et-* unit 0 classifiers dscp RDMA-DSCP
-set class-of-service interfaces et-* congestion-notification-profile RDMA-PFC
-set class-of-service interfaces et-* scheduler-map RDMA-MAP
+set class-of-service scheduler-maps RDMA-MAP forwarding-class network-control scheduler NC-SCHED
+set class-of-service scheduler-maps RDMA-MAP forwarding-class best-effort scheduler BE-SCHED
+${storage ? `# NVMe/RoCE shares the RDMA class. iSCSI and NVMe/TCP get a guaranteed share and
+# ECN, not PFC — storage hosts must mark them AF21 (DSCP ${FABRIC_QOS.storageTcpDscp}).
+set class-of-service forwarding-classes class STORAGE-TCP queue-num 5
+set class-of-service classifiers dscp RDMA-DSCP forwarding-class STORAGE-TCP loss-priority low code-points ${FABRIC_QOS.storageTcpDscp.toString(2).padStart(6, '0')}
+set class-of-service schedulers STORAGE-SCHED transmit-rate percent 20
+set class-of-service schedulers STORAGE-SCHED explicit-congestion-notification
+set class-of-service schedulers STORAGE-SCHED drop-profile-map loss-priority low protocol any drop-profile ECN-WRED
+set class-of-service scheduler-maps RDMA-MAP forwarding-class STORAGE-TCP scheduler STORAGE-SCHED
+` : ''}${ports.map(p => `set class-of-service interfaces ${p} unit 0 classifiers dscp RDMA-DSCP
+set class-of-service interfaces ${p} congestion-notification-profile RDMA-PFC
+set class-of-service interfaces ${p} scheduler-map RDMA-MAP`).join('\n')}
 `
 }
 
 // Juniper QFX spine — IS-IS underlay + eBGP EVPN route-reflection to leaves.
 // A spine is NOT a VTEP: no switch-options vtep-source / vrf-target here.
-function juniperSpineConfig(dev: BOMDevice, idx: number, protoFeatures: string[] = [], needsRoce = false, allDevices: BOMDevice[] = []): string {
+function juniperSpineConfig(dev: BOMDevice, idx: number, protoFeatures: string[] = [], needsRoce = false, allDevices: BOMDevice[] = [], storage = false): string {
   idx = roleIndex(dev, allDevices, idx)
   const lo0ip = roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
   const isoNet = `49.0001.0101.0255.${String(idx + 1).padStart(4, '0')}.00`
-  const roceBlock = needsRoce ? juniperRoceBlock() : ''
+  const roceBlock = needsRoce ? juniperRoceBlock(storage) : ''
   const fabricLinks = renderJuniperFabricLinks('spine', dev, allDevices)
   // Real eBGP leaf peers from the fabric (leaf lo0 10.255.2.(i+1), ASN 65001+i).
   const leafNeighborLines = allDevices
@@ -2657,22 +2664,6 @@ set policy-options policy-statement LOOPBACKS-TO-BGP  term 1 then accept
 ${v6Block}${roceBlock}`.replace(/^!$/gm, '#')
 }
 
-// Junos storage lossless block for DC fabrics carrying NVMe-oF/iSCSI/FCoE.
-// Priority-6 no-drop class via PFC (separate from RoCEv2 priority 3). Emitted
-// for the `storage` app type when the RoCE block isn't already present (the
-// RoCE block already defines a STORAGE no-loss class for GPU fabrics).
-function juniperStorageBlock(): string {
-  return `
-!
-# ── Storage lossless (NVMe-oF / iSCSI / FCoE — PFC priority 6 no-drop) ──────
-set class-of-service forwarding-classes class STORAGE queue-num 5 no-loss
-set class-of-service classifiers dscp STORAGE-DSCP forwarding-class STORAGE loss-priority low code-points 110000
-set class-of-service congestion-notification-profile STORAGE-PFC input dscp code-point 110000 pfc
-set class-of-service interfaces et-* unit 0 classifiers dscp STORAGE-DSCP
-set class-of-service interfaces et-* congestion-notification-profile STORAGE-PFC
-`
-}
-
 function juniperLeafConfig(dev: BOMDevice, idx: number, isMultisite = false, protoFeatures: string[] = [], needsRoce = false, appTypes: AppType[] = [], allDevices: BOMDevice[] = []): string {
   idx = roleIndex(dev, allDevices, idx)
   const leafAsn = 65001 + idx
@@ -2715,10 +2706,7 @@ set policy-options policy-statement ORIGINATE-DEFAULT then accept
 set routing-instances TENANT-A protocols evpn ip-prefix-routes export ORIGINATE-DEFAULT
 ` : ''
   const ipv6 = protoFeatures.includes('IPv6 Dual-Stack')
-  const roceBlock = needsRoce ? juniperRoceBlock() : ''
-  // Storage lossless only when the RoCE block (which already has a STORAGE
-  // class) isn't present, to avoid a duplicate forwarding-class definition.
-  const storageBlock = (!needsRoce && appTypes.includes('storage')) ? juniperStorageBlock() : ''
+  const roceBlock = needsRoce ? juniperRoceBlock(appTypes.includes('storage'), true) : ''
   const v6Block = ipv6 ? `
 !
 # ── IPv6 dual-stack underlay (IS-IS multi-topology) ────────────────────────
@@ -2872,7 +2860,7 @@ set policy-options policy-statement LOOPBACKS-TO-ISIS term 1 then accept
 set policy-options policy-statement LOOPBACKS-TO-BGP  term 1 from interface lo0.0
 set policy-options policy-statement LOOPBACKS-TO-BGP  term 1 then accept
 !
-${dciBlock}${v6Block}${roceBlock}${storageBlock}`.replace(/^!$/gm, '#')
+${dciBlock}${v6Block}${roceBlock}`.replace(/^!$/gm, '#')
 }
 
 // ── Cisco Firewall (Zone-Based / FTD intent) ──────────────────────────────────
@@ -4747,20 +4735,20 @@ ${fwHandoffSegments(dellFwLinks).map(g => `ip route vrf TENANT-A 0.0.0.0/0 ${g.f
 !` : ''}
 ${isGpu ? `! ── RoCEv2 / DCB / ECN — Full Lossless Fabric (OS10) ───────────────────────
 !   Priority 3 → RoCEv2/RDMA (lossless, PFC no-drop)
-!   Priority 6 → Storage/NVMe-oF (lossless, PFC no-drop)
-!   Priority 0-2,4,5,7 → Lossy (ECN-marked, WRED)
+!   (NVMe/RoCE storage shares it; CS6 carries CNP and routing, never paused)
+!   Everything else    → Lossy (ECN-marked, WRED)
 !
 ! DSCP → Traffic Class mapping
 qos-map dscp-tc RDMA-DSCP-MAP
-  dscp 26 28 traffic-class 3    ! AF31/AF32 → TC3 (RoCEv2 lossless)
-  dscp 34 36 traffic-class 5    ! AF41/AF42 → TC5 (Storage lossless)
-  dscp 46    traffic-class 6    ! EF        → TC6 (Latency-sensitive)
+  dscp 26    traffic-class 3    ! AF31     → TC3 (RoCEv2 lossless)
+  dscp 18    traffic-class 5    ! AF21     → TC5 (iSCSI, NVMe/TCP)
+  dscp 46 48 traffic-class 6    ! EF / CS6 → TC6 (latency-sensitive, CNP)
   dscp 0     traffic-class 0    ! BE        → TC0 (Lossy)
 !
 ! ETS (Enhanced Transmission Selection) — bandwidth carving per TC
 qos-map tc-bandwidth-map RDMA-ETS
   traffic-class 3 bandwidth-percent 40   ! RDMA guaranteed 40%
-  traffic-class 5 bandwidth-percent 10   ! Storage guaranteed 10%
+  traffic-class 5 bandwidth-percent 10   ! TCP storage guaranteed 10%
   traffic-class 6 bandwidth-percent 10   ! Low-latency guaranteed 10%
   traffic-class 0 bandwidth-percent 40   ! Lossy best-effort 40%
 !
@@ -4770,7 +4758,6 @@ dcb-map RDMA-LOSSLESS
   tc-bandwidth-map RDMA-ETS
   priority-flow-control mode on
     priority 3 no-drop
-    priority 6 no-drop
 !
 ! ECN thresholds. TC3 is the one DCQCN needs: RoCE rate-limits on ECN marks
 ! from its OWN lossless class. This profile used to mark only the lossy
@@ -4783,7 +4770,7 @@ qos-map wred-profile LOSSY-ECN
   traffic-class 6 green  min-threshold 50 max-threshold 90 drop-probability 100
 !
 ! Apply DCB map + DSCP trust + ECN to all fabric ports
-interface range ethernet 1/1/1-1/1/${dev.ports}
+interface range ethernet 1/1/1-1/1/${qosPortMax(dev, allDevices)}
   trust dscp
   dcb-map RDMA-LOSSLESS
   pfc-watchdog on
@@ -4849,7 +4836,37 @@ logging <CHANGE-ME-syslog-ip> vrf mgmt severity informational
  * links, VTEP, border-leaf handoff) skipped them. This is the standard
  * treatment the other fabric vendors get — including the AM6 underlay.
  */
-function arubaFabricConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
+/**
+ * AOS-CX lossless RoCEv2 (AQ8), from HPE's AOS-CX QoS guides for the CX
+ * 832x/9300/10000: a lossless pool must own the priority before PFC can be
+ * enabled on a port, and ECN is a threshold profile.
+ */
+function arubaRoceBlock(dev: BOMDevice, storage: boolean, allDevices: BOMDevice[]): string {
+  return `! ── QoS — RoCEv2 lossless fabric (PFC + ECN/DCQCN) ─────────────────────────
+!   DSCP 26 (RoCEv2 data) → local priority 3 → no-drop, ECN-marked
+!   DSCP 48 (CNP, routing) stays in local priority 6
+${storage ? `!   DSCP 18 (iSCSI, NVMe/TCP) → local priority 4, ECN-marked, no PFC.
+!   Storage hosts must mark it (AF21).
+` : ''}qos trust dscp
+qos dscp-map 26 local-priority 3
+${storage ? `qos dscp-map ${FABRIC_QOS.storageTcpDscp} local-priority 4
+` : ''}!
+! Headroom depends on port speed and cable length — size it per platform.
+qos pool 1 lossless size 50 percent headroom 5000 kbytes priorities 3
+!
+qos threshold-profile ROCE-ECN
+    queue 3 action ecn all min-threshold 3072 kbytes max-threshold 4096 kbytes
+${storage ? `    queue 4 action ecn all min-threshold 3072 kbytes max-threshold 4096 kbytes
+` : ''}!
+apply qos threshold-profile ROCE-ECN
+!
+interface 1/1/1-1/1/${qosPortMax(dev, allDevices)}
+    flow-control priority 3
+!
+`
+}
+
+function arubaFabricConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [], needsRoce = false, storage = false): string {
   idx = roleIndex(dev, allDevices, idx)
   const isSpine = dev.subLayer === 'spine'
   const asn = isSpine ? 65000 : 65000 + Math.floor(idx / 2) + 1
@@ -4912,7 +4929,7 @@ bfd
 interface loopback 0
     ip address ${lo0}/32
 !
-! ── FABRIC LINKS (topology-driven from BOM port-math) ───────────────────────
+${needsRoce ? arubaRoceBlock(dev, storage, allDevices) : ''}! ── FABRIC LINKS (topology-driven from BOM port-math) ───────────────────────
 ${fabricIfaces || '! No fabric peers in this design'}
 ${isSpine ? '' : `! ── TENANT / VXLAN (leaf only — the spine is not a VTEP) ────────────────────
 vlan 10
@@ -5636,29 +5653,18 @@ enable stpd s0
 
 // ── Nokia SR Linux Config ───────────────────────────────────────────────────
 
-function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, protoFeatures: string[] = [], appTypes: AppType[] = [], allDevices: BOMDevice[] = []): string {
+function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, protoFeatures: string[] = [], needsRoce = false, allDevices: BOMDevice[] = []): string {
   idx = roleIndex(dev, allDevices, idx)
   const isSpine = dev.subLayer === 'spine'
-  // Storage lossless (NVMe-oF/iSCSI) — PFC priority-6 no-drop, leaf only.
-  const storageBlock = (!isSpine && appTypes.includes('storage')) ? `
+  // Lossless QoS is NOT generated for SR Linux: PFC there needs a pfc-queue, a
+  // buffer reservation per forwarding complex and a pfc-mapping-profile whose
+  // form changes between releases. The block emitted before covered one port
+  // with statements that match no release. V-09 reports the gap.
+  const losslessNote = needsRoce ? `
 
-    # ── Storage lossless QoS (NVMe-oF / iSCSI — PFC priority 6 no-drop) ─────
-    qos {
-        forwarding-classes {
-            forwarding-class storage {
-                forwarding-class-index 6
-            }
-        }
-        interfaces {
-            interface ethernet-1/1 {
-                output {
-                    pfc {
-                        priority [ 6 ]
-                    }
-                }
-            }
-        }
-    }` : ''
+    # ── Lossless RoCEv2 QoS is NOT generated for SR Linux ───────────────────
+    # Configure PFC (priority 3, DSCP 26) and ECN from Nokia's QoS guide for
+    # your release before carrying RoCE or NVMe/RoCE on this fabric.` : ''
   const asn = isSpine ? 65000 : 65001 + idx
   const lo0ip = isSpine
     ? roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
@@ -6024,7 +6030,7 @@ ${bgpNeighbors}
             }
         }
     }
-${evpnBlock}${storageBlock}
+${evpnBlock}${losslessNote}
 `
 }
 
@@ -8009,12 +8015,13 @@ const NON_NETWORK_LAYERS = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit'])
 
 /**
  * Whether a design's fabric carries RDMA and must be lossless (AQ6): the GPU
- * use case always does, and any other design does when the HPC / AI workload
- * type is selected. The same answer for every vendor — it used to be on for
+ * use case always does, and any other design does when the HPC / AI or the
+ * storage workload type is selected (NVMe/RoCE is RDMA; storage PFC used to be
+ * emitted on the leaves only, so it was never lossless end to end — AQ8). The same answer for every vendor — it used to be on for
  * every Dell or NVIDIA DC design whether or not anything asked for it.
  */
 export function needsLosslessFabric(useCase: UseCase | '', appTypes: readonly AppType[] = []): boolean {
-  return useCase === 'gpu' || appTypes.includes('hpc')
+  return useCase === 'gpu' || appTypes.includes('hpc') || appTypes.includes('storage')
 }
 
 export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '' = '', appTypes: AppType[] = [], allDevices: BOMDevice[] = [], protoFeatures: string[] = []): string {
@@ -8025,6 +8032,7 @@ export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '
   // fabric with no RDMA traffic risks pause storms and head-of-line blocking,
   // so a general-purpose DC gets it only when the design asks for it.
   const needsRoce = needsLosslessFabric(useCase, appTypes)
+  const storage = appTypes.includes('storage')
 
   if (v === 'Palo Alto' && l === 'firewall')                        return paloAltoFirewallConfig(dev, idx, useCase, allDevices)
   if (isOranSubLayer(l))                                             return oranConfig(dev, idx, allDevices)
@@ -8033,22 +8041,22 @@ export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '
   if (v === 'Cisco'     && l === 'wan-edge' && isSdWanEdge(dev))     return sdwanEdgeConfig(dev, idx, allDevices)
   if (v === 'Cisco'     && l === 'wan-edge' && isIosXrPlatform(dev))  return iosxrPeConfig(dev, idx, allDevices)
   if (v === 'Cisco'     && l === 'wan-edge')                         return iosxeWanConfig(dev, idx, allDevices)
-  if (v === 'Cisco'     && l === 'spine')                            return nxosSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures)
+  if (v === 'Cisco'     && l === 'spine')                            return nxosSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures, storage)
   if (v === 'Cisco'     && l === 'leaf')                             return nxosLeafConfig(dev, idx, needsRoce, allDevices, protoFeatures, useCase === 'multisite', appTypes)
   if (v === 'Cisco'     && (l === 'distribution' || l === 'access')) return iosxeCampusConfig(dev, idx, appTypes, allDevices)
-  if (v === 'Arista'    && l === 'spine')                            return aristaSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures)
+  if (v === 'Arista'    && l === 'spine')                            return aristaSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures, storage)
   if (v === 'Arista'    && l === 'leaf')                             return aristaLeafConfig(dev, idx, needsRoce, allDevices, protoFeatures, useCase === 'multisite', appTypes)
   if (v === 'Arista'    && (l === 'distribution' || l === 'access')) return aristaCampusConfig(dev, idx, allDevices, appTypes)
-  if (v === 'Juniper'   && l === 'spine')                            return juniperSpineConfig(dev, idx, protoFeatures, needsRoce, allDevices)
+  if (v === 'Juniper'   && l === 'spine')                            return juniperSpineConfig(dev, idx, protoFeatures, needsRoce, allDevices, storage)
   if (v === 'Juniper'   && l === 'leaf')                             return juniperLeafConfig(dev, idx, useCase === 'multisite', protoFeatures, needsRoce, appTypes, allDevices)
   if (v === 'Juniper'   && (l === 'distribution' || l === 'access')) return juniperCampusConfig(dev, idx, allDevices, appTypes)
   if (v === 'Juniper'   && l === 'firewall')                         return juniperSrxConfig(dev, idx, useCase, allDevices)
   if (v === 'Juniper'   && l === 'wan-edge')                         return juniperWanConfig(dev, idx, allDevices)
-  if (v === 'Nokia'     && (l === 'spine' || l === 'leaf'))          return nokiaSrLinuxConfig(dev, idx, useCase === 'multisite', protoFeatures, appTypes, allDevices)
+  if (v === 'Nokia'     && (l === 'spine' || l === 'leaf'))          return nokiaSrLinuxConfig(dev, idx, useCase === 'multisite', protoFeatures, needsRoce, allDevices)
   if (v === 'Fortinet'  && l === 'firewall')                         return fortinetFirewallConfig(dev, idx, useCase, allDevices)
   if (v === 'Fortinet'  && (l === 'distribution' || l === 'access')) return fortinetCampusConfig(dev, idx, appTypes, allDevices)
   if (v === 'Dell EMC'  && (l === 'spine' || l === 'leaf'))          return dellOs10SwitchConfig(dev, idx, needsRoce, allDevices)
-  if (v === 'HPE Aruba' && (l === 'spine' || l === 'leaf'))          return arubaFabricConfig(dev, idx, allDevices)
+  if (v === 'HPE Aruba' && (l === 'spine' || l === 'leaf'))          return arubaFabricConfig(dev, idx, allDevices, needsRoce, storage)
   if (v === 'HPE Aruba')                                             return arubaCampusConfig(dev, idx, allDevices, appTypes)
   if (v === 'NVIDIA'    && (l === 'spine' || l === 'leaf'))          return nvidiaSpectrumConfig(dev, idx, needsRoce, allDevices, useCase)
   if (v === 'Extreme Networks')                                      return extremeExosConfig(dev, idx, allDevices, appTypes, useCase)
