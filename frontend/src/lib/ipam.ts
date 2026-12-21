@@ -1,5 +1,5 @@
 import type { AppType, BOMDevice, UseCase } from '@/types'
-import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
+import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, campusBlocks, campusMgmtIp, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
 
 // ── IPAM data model ──────────────────────────────────────────────────────────
 // Canonical IP / VLAN / VNI planning, derived from the BOM + intent. This is
@@ -108,11 +108,11 @@ export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
   })
 
   const showAccess = access.slice(0, 8)
-  showAccess.forEach((d, i) => {
-    rows.push({ device: d.hostname, layer: 'Access', iface: 'Vlan99', ip: roleIp('10.255.99.1', RoleSlot.CampusMgmt, dists.length + i), prefix: '/24', purpose: 'OOB management SVI' })
+  showAccess.forEach(d => {
+    rows.push({ device: d.hostname, layer: 'Access', iface: 'Vlan99', ip: campusMgmtIp(d, devices), prefix: '/24', purpose: 'OOB management SVI' })
   })
   if (access.length > 8) {
-    rows.push({ device: `… +${access.length - 8} more`, layer: 'Access', iface: 'Vlan99', ip: `${roleIp('10.255.99.1', RoleSlot.CampusMgmt, dists.length + 8)} – ${roleIp('10.255.99.1', RoleSlot.CampusMgmt, dists.length + access.length - 1)}`, prefix: '/24', purpose: 'OOB management — same scheme' })
+    rows.push({ device: `… +${access.length - 8} more`, layer: 'Access', iface: 'Vlan99', ip: `${campusMgmtIp(access[8], devices)} – ${campusMgmtIp(access[access.length - 1], devices)}`, prefix: '/24', purpose: 'OOB management — same scheme' })
   }
 
   return rows
@@ -157,12 +157,18 @@ function genVLANsBase(useCase: string, devices: BOMDevice[], appTypes: AppType[]
   // put MGMT on VLAN 10 — which every generator uses for user data — and
   // declare 21/40/50/60 that no campus switch creates.
   if (useCase === 'campus') {
-    const { data, voice, mgmt } = CAMPUS_VLANS
-    return [
-      { id: data.id,  name: data.name,  subnet: '<CHANGE-ME-site-data-subnet>',  gw: 'FHRP VIP (distribution pair)', dhcp: 'Site DHCP', purpose: 'User endpoints', layer: 'access' },
-      { id: voice.id, name: voice.name, subnet: '<CHANGE-ME-site-voice-subnet>', gw: 'FHRP VIP (distribution pair)', dhcp: 'Site DHCP', purpose: 'IP telephony — configured only when the voice app type is selected', layer: 'access' },
-      { id: mgmt.id,  name: mgmt.name,  subnet: mgmt.subnet, gw: mgmt.vip, dhcp: 'Static', purpose: 'Switch management SVI and trunk native VLAN', layer: 'mgmt' },
-    ]
+    const { data, voice } = CAMPUS_VLANS
+    // One row set per distribution block: the VLAN ids repeat, the subnets do not.
+    const blocks = campusBlocks(devices)
+    return blocks.flatMap(({ id, mgmt }) => {
+      const p = id === 1 ? 'site' : `block${id}`
+      const where = blocks.length > 1 ? ` (block ${id})` : ''
+      return [
+        { id: data.id,  name: data.name,  subnet: `<CHANGE-ME-${p}-data-subnet>`,  gw: 'FHRP VIP (distribution pair)', dhcp: 'Site DHCP', purpose: `User endpoints${where}`, layer: 'access' },
+        { id: voice.id, name: voice.name, subnet: `<CHANGE-ME-${p}-voice-subnet>`, gw: 'FHRP VIP (distribution pair)', dhcp: 'Site DHCP', purpose: `IP telephony — configured only when the voice app type is selected${where}`, layer: 'access' },
+        { id: mgmt.id,  name: mgmt.name,  subnet: mgmt.subnet, gw: mgmt.vip, dhcp: 'Static', purpose: `Switch management SVI and trunk native VLAN${where}`, layer: 'mgmt' },
+      ]
+    })
   }
   return base
 }

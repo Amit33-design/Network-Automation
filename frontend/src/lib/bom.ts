@@ -1,6 +1,6 @@
 import type { AppState, BOMDevice, BudgetTier, Scale, UseCase } from '@/types'
 import { PRODUCTS } from './products'
-import { peerLinkPorts, leafHostPortMax } from './configgen'
+import { peerLinkPorts, leafHostPortMax, campusBlocks, campusDownlinkMax } from './configgen'
 
 // ── Scale definitions ────────────────────────────────────────────────────────
 
@@ -415,8 +415,9 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
       const distProdId = prefs['distribution']
       const distSku = distProdId ? PRODUCTS.find(p => p.id === distProdId) : undefined
       const distDownlinks = Math.max(1, (distSku?.ports ?? 48) - (distSku?.uplinks ?? 4))
-      const rawDist = Math.max(2, Math.ceil(accessCount / distDownlinks))
-      const distCount = rawDist % 2 === 0 ? rawDist : rawDist + 1
+      // Each access switch takes a port on BOTH members of its pair, so one
+      // pair serves as many access switches as one member has downlinks (AQ13).
+      const distCount = 2 * Math.max(1, Math.ceil(accessCount / distDownlinks))
 
       scaleDef = { distribution: distCount, access: accessCount }
       if (needFirewall) scaleDef['firewall'] = distCount <= 4 ? 2 : 4
@@ -1095,6 +1096,10 @@ export function buildCabling(
       const downstream = Math.max(froms.length, tos.length)
       const upstream = Math.min(froms.length, tos.length)
       qty = downstream * Math.min(2, Math.max(1, upstream))
+    } else if (conn.from === 'distribution' && conn.to === 'access') {
+      // Two uplinks per access switch, to its own pair (AQ13) — not one to
+      // every distribution switch, which billed 8 where the config has 2.
+      qty = tos.length * Math.min(2, froms.length)
     } else if (conn.from === 'firewall' && conn.to === 'leaf') {
       // Only the border leaves terminate the handoff (Z3), not every leaf.
       qty = froms.length * Math.min(tos.length, BORDER_LEAF_COUNT)
@@ -1393,6 +1398,16 @@ export function validateBOM(
     if (dist.length < 2) {
       issues.push({ severity: 'error', category: 'redundancy',
         message: 'Only 1 distribution switch — single point of failure.' })
+    }
+    const blocks = campusBlocks(devices)
+    const full = blocks.find(b => b.dists.length > 0 && b.access.length > campusDownlinkMax(b.dists[0], devices))
+    if (full) {
+      issues.push({ severity: 'error', category: 'capacity',
+        message: `Distribution block ${full.id} has ${full.access.length} access switches but ${full.dists[0].hostname} has ${campusDownlinkMax(full.dists[0], devices)} downlink ports. Add a distribution pair.` })
+    }
+    if (blocks.length > 1 && !devices.some(d => d.subLayer === 'core')) {
+      issues.push({ severity: 'warning', category: 'capacity',
+        message: `${blocks.length} distribution pairs are joined only through the firewalls. Each switch has a routed core uplink configured, but this BOM contains no core switches: add a core for traffic between them.` })
     }
   }
 
