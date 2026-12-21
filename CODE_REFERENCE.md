@@ -699,7 +699,7 @@ JWT, optional `/api/auth/totp-verify` MFA step) and **local demo profiles**
   `Gap G-A9` describe block of `test/configgen.test.ts`.
 
 ### Storage networking + lossless QoS (G-A11, reworked in AQ8)
-- **Step 4 tables (AQ11)** — `lib/routing-design.ts`: `bgpSessions(cfg)`, `ownAddresses(cfg)`, `routingDesign(devices, useCase, configs)` → BGP / protocol / OSPF rows, `routePropagation(...)`. `lib/plant-view.ts`: `physicalLinkRows(devices, cabling, optics, useCase)`, `mermaidDiagram(devices, cabling, useCase)`. Everything is read from the generated configs or `expandCablePlan`; the page holds no wiring or routing data of its own.
+- **Step 4 tables (AQ11)** — `lib/routing-design.ts`: `bgpSessions(cfg)`, `ownAddresses(cfg)`, `routingDesign(devices, useCase, configs)` → BGP / protocol / OSPF rows, `routePropagation(...)`. `lib/plant-view.ts`: `physicalLinkRows(devices, cabling, optics, useCase)`, `mermaidDiagram(devices, cabling, useCase)`. Everything is read from the generated configs or `expandCablePlan`; the page holds no wiring or routing data of its own. `lib/failure-sim.ts` (AQ12): `cableGraph`, `pathsFrom(src, graph, devices, failed?)`, `failureImpact(failed, devices, graph, configs)` drive the Simulate tab.
 - **DC overlay plan (AQ9)** — `overlaySegments(appTypes)` / `STORAGE_SEGMENTS` / `TENANT_OVERLAY` in `configgen.ts` are the only definition of the bridged segments (VLAN, VNI, route-target, gateway placeholder); all 8 leaf generators, `ipam.ts` (`genVLANs`/`genVNIs(useCase, devices, appTypes)`) and `design-caption.ts` `overlayLines(cfg)` use it. `fabricOverlay(useCase, devices, appTypes)` says what a design really runs (none on a Cumulus GPU fabric, no L3VNI on EXOS). `evpnMhLeafAsn` — one ASN per leaf on vendors without a peer-link.
 - **`FABRIC_QOS`** (exported) — RoCE DSCP 26, CNP 48, TCP storage 18; one plan for every vendor.
 - **`qosPortMax(dev, allDevices)`** — last port the lossless policy covers: host block AND fabric uplinks.
@@ -1764,7 +1764,7 @@ hooks they used (`useRunZTP`/`useRunChecks`/`usePollMonitoring`) are retained
   - **routing** — BGP peer table, protocol summary, OSPF area table from `routingDesign()` (AQ11)
   - **physical** (M-23) — cabling schedule (`physicalLinkRows()`), first 200 runs
   - **mermaid** (M-25) — Mermaid diagram **text** (`mermaidDiagram()`) with copy/download `.mmd` (no rendering library — text only, per "no d3/mermaid render" convention)
-  - **simulate** (M-26) — device-failure simulator: `simulateFailure()` (blast radius + convergence calc), `genReachabilityMatrix()` (✓/✗ grid via `getTopDevices()`), `routePropagation()`
+  - **simulate** (M-26) — device-failure simulator: `failureImpact()` and the `pathsFrom()` reachability matrix (`getTopDevices()` picks the rows), `routePropagation()`
   - **summary** (M-27) — Intent/Topology/BOM/Compliance cards + `buildSummaryText()` plain-text export with copy
   - **refdesigns** (M-24) — static `REF_DESIGNS` map (campus/dc/gpu/wan/multisite/multicloud) with `VENDOR_BADGE_COLORS`, active use case sorted first
 - Shared types: `RefDesign, IPBlock, IPRow, VLANRow, VNIRow, BGPRow, ProtoRow, OSPFRow, CableRow, ReachabilityEntry, RoutePropRow`

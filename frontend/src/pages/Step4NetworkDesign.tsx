@@ -10,6 +10,7 @@ import { formatUSD, cn } from '@/lib/utils'
 import { haPairInfo, DCI_RT_ASN, CAMPUS_VLANS, fabricOverlay, generateAllConfigs } from '@/lib/configgen'
 import { routingDesign, routePropagation, type BgpRow } from '@/lib/routing-design'
 import { physicalLinkRows, mermaidDiagram } from '@/lib/plant-view'
+import { cableGraph, failureImpact, pathsFrom } from '@/lib/failure-sim'
 import { fhrpKind, pairTech } from '@/lib/design-caption'
 import { genIPBlocks, genIPRows, genVLANs, genVNIs, buildNetBoxIpamExport } from '@/lib/ipam'
 import { buildNetBoxDcimExport } from '@/lib/netbox-dcim'
@@ -235,75 +236,16 @@ const USE_CASE_LABELS: Record<string, string> = {
   multisite: 'Multi-Site DCI', multicloud: 'Multi-Cloud', aviatrix: 'Aviatrix Overlay',
 }
 
-// ── Physical Links helpers (M-23) ────────────────────────────────
 // ── Simulate helpers (M-26) ──────────────────────────────────────
-interface ReachabilityEntry { from: string; to: string; reachable: boolean; path: string }
-
-function getTopDevices(devices: BOMDevice[], n = 6): BOMDevice[] {
+/** The matrix always includes the failed device, so its row shows the failure. */
+function getTopDevices(devices: BOMDevice[], failedId: string | null, n = 8): BOMDevice[] {
   // Priority order: firewall > spine > leaf > distribution > access > others
   const order: Record<string, number> = { firewall: 0, spine: 1, leaf: 2, distribution: 3, access: 4 }
   const sorted = [...devices].sort((a, b) => (order[a.subLayer] ?? 9) - (order[b.subLayer] ?? 9))
-  return sorted.slice(0, n)
-}
-
-function simulateFailure(failedDevice: BOMDevice, allDevices: BOMDevice[], useCase: string): { affected: string[]; vlans: number[]; convergenceMs: number } {
-  const isSpine   = failedDevice.subLayer === 'spine'
-  const isLeaf    = failedDevice.subLayer === 'leaf'
-  const isFirewall= failedDevice.subLayer === 'firewall'
-  const isDC      = useCase === 'dc' || useCase === 'multisite' || useCase === 'gpu'
-
-  const spineCount = allDevices.filter(d => d.subLayer === 'spine').length
-
-  let affected: string[] = []
-  let vlans: number[] = []
-  let convergenceMs = 500
-
-  if (isSpine) {
-    // If only 1 spine left after failure, traffic disrupted
-    if (spineCount <= 1) {
-      affected = allDevices.filter(d => d.subLayer === 'leaf').map(d => d.hostname)
-      vlans = [100, 101, 200, 30, 20]
-    } else {
-      affected = [`ECMP reduced from ${spineCount} to ${spineCount - 1} paths`]
-      vlans = []
-    }
-    convergenceMs = isDC ? 150 : 800
-  } else if (isLeaf) {
-    affected = [`Servers connected to ${failedDevice.hostname}`, `VLANs on ${failedDevice.hostname}`]
-    vlans = [100, 101]
-    convergenceMs = isDC ? 200 : 600
-  } else if (isFirewall) {
-    affected = ['All internet-bound traffic', 'Default-route dependent subnets']
-    vlans = [60, 21]
-    convergenceMs = 2000
-  } else {
-    affected = [`Devices connected to ${failedDevice.hostname}`]
-    vlans = [20, 30]
-    convergenceMs = 300
-  }
-
-  // HA: if spare exists, convergence is fast
-  const spareExists = allDevices.some(d => d.subLayer === failedDevice.subLayer && d.id !== failedDevice.id)
-  if (spareExists) convergenceMs = Math.min(convergenceMs, 300)
-
-  return { affected, vlans, convergenceMs }
-}
-
-function genReachabilityMatrix(topDevices: BOMDevice[], failedId: string | null): ReachabilityEntry[] {
-  const entries: ReachabilityEntry[] = []
-  for (const src of topDevices) {
-    for (const dst of topDevices) {
-      if (src.id === dst.id) continue
-      const srcFailed = src.id === failedId
-      const dstFailed = dst.id === failedId
-      const reachable = !srcFailed && !dstFailed
-      const path = srcFailed || dstFailed
-        ? '—'
-        : `${src.subLayer} → ${dst.subLayer}`
-      entries.push({ from: src.hostname, to: dst.hostname, reachable, path })
-    }
-  }
-  return entries
+  const perTier = Math.max(2, Math.floor(n / Math.max(1, new Set(sorted.map(d => d.subLayer)).size)))
+  const pick = sorted.filter(d => d.subLayer !== 'gpu-compute' && sorted.filter(x => x.subLayer === d.subLayer).indexOf(d) < perTier).slice(0, n)
+  const failed = devices.find(d => d.id === failedId)
+  return failed && !pick.includes(failed) ? [...pick, failed] : pick
 }
 
 // ── Summary helpers (M-27) ──────────────────────────────────────
@@ -423,13 +365,19 @@ export function Step4NetworkDesign() {
   const mermaidCode = useMemo(() => mermaidDiagram(generatedDevices, cablingData, useCase), [generatedDevices, cablingData, useCase])
 
   // M-26: Simulate
-  const topDevices = useMemo(() => getTopDevices(generatedDevices, 6), [generatedDevices])
+  const topDevices = useMemo(() => getTopDevices(generatedDevices, failedDeviceId), [generatedDevices, failedDeviceId])
   const failedDevice = failedDeviceId ? generatedDevices.find(d => d.id === failedDeviceId) ?? null : null
+  const graph = useMemo(() => cableGraph(generatedDevices, cablingData, useCase), [generatedDevices, cablingData, useCase])
   const failureSim   = useMemo(
-    () => failedDevice ? simulateFailure(failedDevice, generatedDevices, useCase) : null,
-    [failedDevice, generatedDevices, useCase]
+    () => failedDevice ? failureImpact(failedDevice, generatedDevices, graph, configs) : null,
+    [failedDevice, generatedDevices, graph, configs]
   )
-  const reachMatrix = useMemo(() => genReachabilityMatrix(topDevices, failedDeviceId), [topDevices, failedDeviceId])
+  const reachMatrix = useMemo(
+    () => new Map(topDevices.map(d => [d.hostname, {
+      now: pathsFrom(d.hostname, graph, generatedDevices, failedDevice?.hostname),
+      base: pathsFrom(d.hostname, graph, generatedDevices),
+    }])),
+    [topDevices, graph, generatedDevices, failedDevice])
   const routeProp   = useMemo(() => routePropagation(generatedDevices, useCase, configs), [generatedDevices, useCase, configs])
 
   // D1: Computed topology — vPC/MLAG pairs, FHRP gateways, multisite DCI route-targets
@@ -1014,28 +962,29 @@ export function Step4NetworkDesign() {
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                     <div>
-                      <div className="text-gray-400 mb-1 font-semibold">Affected paths / devices</div>
-                      {failureSim.affected.length === 0
-                        ? <div className="text-green-400">No traffic impact (HA redundancy active)</div>
-                        : failureSim.affected.map((a, i) => <div key={i} className="text-red-300">• {a}</div>)
-                      }
+                      <div className="text-gray-400 mb-1 font-semibold">Paths lost</div>
+                      {failureSim.isolated.length === 0
+                        ? <div className="text-green-400">Every other device keeps a cabled path</div>
+                        : <div className="text-red-300">Cut off: {failureSim.isolated.slice(0, 8).join(', ')}{failureSim.isolated.length > 8 && ` +${failureSim.isolated.length - 8} more`}</div>}
+                      {failureSim.degraded.slice(0, 4).map(d => (
+                        <div key={d.device} className="text-gray-300">{d.device}: {d.before} → {d.after} links</div>
+                      ))}
+                      {failureSim.degraded.length > 4 && <div className="text-gray-500">+{failureSim.degraded.length - 4} more devices lose links</div>}
                     </div>
                     <div>
-                      <div className="text-gray-400 mb-1 font-semibold">Affected VLANs</div>
-                      {failureSim.vlans.length === 0
-                        ? <div className="text-green-400">No VLAN impact</div>
-                        : failureSim.vlans.map(v => <div key={v} className="text-orange-300">• VLAN {v}</div>)
-                      }
-                    </div>
-                    <div>
-                      <div className="text-gray-400 mb-1 font-semibold">Est. Convergence</div>
-                      <div className={cn('text-xl font-bold', failureSim.convergenceMs < 500 ? 'text-green-400' : failureSim.convergenceMs < 1000 ? 'text-yellow-400' : 'text-red-400')}>
-                        {failureSim.convergenceMs < 1000
-                          ? `${failureSim.convergenceMs} ms`
-                          : `${(failureSim.convergenceMs / 1000).toFixed(1)} s`
-                        }
+                      <div className="text-gray-400 mb-1 font-semibold">Service on this device</div>
+                      <div className={failureSim.partner ? 'text-green-400' : 'text-orange-300'}>
+                        {failureSim.partner ? `Taken over by ${failureSim.partner}` : 'No paired device'}
                       </div>
-                      <div className="text-gray-500 text-xs mt-1">BFD + fast-reroute</div>
+                      {failureSim.segments.map(v => <div key={v} className="text-gray-300">{v}</div>)}
+                      {failureSim.partner && failedDevice.subLayer === 'leaf' && (
+                        <div className="text-orange-300">Servers cabled only to {failedDevice.hostname} go offline</div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-gray-400 mb-1 font-semibold">Failure detection</div>
+                      <div className="text-gray-200 font-mono">{failureSim.detection ?? 'Platform default timers'}</div>
+                      <div className="text-gray-500 mt-1">From this device's config. Total recovery time also depends on the platform.</div>
                     </div>
                   </div>
                 </div>
@@ -1050,7 +999,7 @@ export function Step4NetworkDesign() {
           <Card>
             <h3 className="text-sm font-semibold text-gray-300 mb-3">
               Reachability Matrix
-              <span className="ml-2 text-xs text-gray-500 font-normal">Top {topDevices.length} devices</span>
+              <span className="ml-2 text-xs text-gray-500 font-normal">{topDevices.length} devices · cabled paths in this design, hover for the route</span>
               {failedDeviceId && <span className="ml-2 text-xs text-red-400 font-normal">(simulating failure)</span>}
             </h3>
             {topDevices.length < 2 ? (
@@ -1078,13 +1027,15 @@ export function Step4NetworkDesign() {
                           if (src.id === dst.id) {
                             return <td key={dst.id} className="px-2 py-1 text-center text-gray-600">—</td>
                           }
-                          const entry = reachMatrix.find(e => e.from === src.hostname && e.to === dst.hostname)
-                          const ok = entry ? entry.reachable : true
+                          const path = reachMatrix.get(src.hostname)?.now.get(dst.hostname)
+                          const cabled = reachMatrix.get(src.hostname)?.base.has(dst.hostname)
                           return (
                             <td key={dst.id} className="px-2 py-1 text-center">
-                              {ok
-                                ? <span className="text-green-400 text-base" title={entry?.path}>✓</span>
-                                : <span className="text-red-400 text-base" title="unreachable">✗</span>
+                              {path
+                                ? <span className="text-green-400 text-base" title={path.join(' → ')}>✓</span>
+                                : cabled
+                                  ? <span className="text-red-400 text-base" title="Path lost">✗</span>
+                                  : <span className="text-gray-500" title="No cabled path in this design: reached over a provider or cloud network, or not connected">n/c</span>
                               }
                             </td>
                           )

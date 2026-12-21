@@ -59,13 +59,13 @@ function addressFamilies(cfg: string): string {
 }
 
 /** The keepalive/hold pair the config sets, or that it leaves to the platform. */
-function bgpTimers(cfg: string): string {
+export function bgpTimers(cfg: string): string {
   const m = cfg.match(/timers (?:bgp )?(\d+) (\d+)/) ?? cfg.match(/keep-alive (\d+) hold-time (\d+)/)
     ?? cfg.match(/timers keepalive (\d+)[\s\S]*?timers hold (\d+)/)
   return m ? `${m[1]}s / hold ${m[2]}s` : 'platform default'
 }
 
-function bfdTimers(cfg: string): string {
+export function bfdTimers(cfg: string): string {
   const m = cfg.match(/bfd (?:multihop )?interval (\d+) min_rx \d+ multiplier (\d+)/) ?? cfg.match(/bfd-liveness-detection minimum-interval (\d+)(?: multiplier (\d+))?/)
   return m ? `${m[1]} ms${m[2] ? ` × ${m[2]}` : ''}` : 'platform default'
 }

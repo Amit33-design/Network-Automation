@@ -61,7 +61,7 @@ export function fhrpKind(cfg: string): string | undefined {
 /** The bridged segments and L3VNI a VTEP's own config carries. */
 export function overlayLines(cfg: string): { l2: string[]; l3?: string } {
   const t = TENANT_OVERLAY
-  const segs = [{ vlan: t.vlan, l2vni: t.l2vni }, ...STORAGE_SEGMENTS.filter(g => new RegExp(`\\b${g.l2vni}\\b`).test(cfg))]
+  const segs = [{ vlan: t.vlan, l2vni: t.l2vni }, ...STORAGE_SEGMENTS].filter(g => new RegExp(`\\b${g.l2vni}\\b`).test(cfg))
   return {
     l2: segs.map(g => `VLAN ${g.vlan} → VNI ${g.l2vni}`),
     l3: new RegExp(`\\b${t.l3vni}\\b`).test(cfg) ? `${t.vrf} · L3VNI ${t.l3vni}` : undefined,
