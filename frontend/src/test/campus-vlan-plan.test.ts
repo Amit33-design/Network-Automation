@@ -8,7 +8,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import { buildDeviceList } from '@/lib/bom'
-import { generateAllConfigs, CAMPUS_VLANS } from '@/lib/configgen'
+import { generateAllConfigs, campusBlockOf, CAMPUS_VLANS } from '@/lib/configgen'
 import { genVLANs, genIPRows } from '@/lib/ipam'
 import { stripComments } from '@/lib/config-text'
 import { validateConfigs } from '@/lib/config-validator'
@@ -36,8 +36,8 @@ function vlansOf(cfg: string): Set<number> {
 /** Address + FHRP VIP of a distribution switch's management SVI. */
 function mgmtSvi(cfg: string): { ip?: string, vip?: string } {
   const c = stripComments(cfg)
-  const ip = /\b(10\.255\.99\.\d+)(?:\/24| 255\.255\.255\.0)/.exec(c)?.[1]
-  const vip = /(?:standby \d+ ip|virtual-router address|virtual-address|address|vrip|vrid \d+ add) (10\.255\.99\.254)\b/.exec(c)?.[1]
+  const ip = /\b(10\.255\.(?:99|1\d\d)\.\d+)(?:\/24| 255\.255\.255\.0)/.exec(c)?.[1]
+  const vip = /(?:standby \d+ ip|virtual-router address|virtual-address|address|vrip|vrid \d+ add) (10\.255\.(?:99|1\d\d)\.254)\b/.exec(c)?.[1]
   return { ip, vip }
 }
 
@@ -86,9 +86,10 @@ describe('campus VLAN plan (AN7)', () => {
     expect(dist.length).toBeGreaterThanOrEqual(2)
     const ips = new Set<string>()
     for (const d of dist) {
+      const { mgmt } = campusBlockOf(d, devices)
       const { ip, vip } = mgmtSvi(configs[d.id])
-      expect(ip, `${d.hostname}: no mgmt SVI in ${CAMPUS_VLANS.mgmt.subnet}`).toBeDefined()
-      expect(vip, `${d.hostname}: FHRP VIP is not ${CAMPUS_VLANS.mgmt.vip}`).toBe(CAMPUS_VLANS.mgmt.vip)
+      expect(ip?.replace(/\.\d+$/, '.0/24'), `${d.hostname}: no mgmt SVI in ${mgmt.subnet}`).toBe(mgmt.subnet)
+      expect(vip, `${d.hostname}: FHRP VIP is not ${mgmt.vip}`).toBe(mgmt.vip)
       ips.add(ip!)
     }
     expect(ips.size, 'two distribution switches share one address').toBe(dist.length)

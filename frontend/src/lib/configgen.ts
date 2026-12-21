@@ -1031,13 +1031,12 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
       })
     }
   }
-  // Campus: access switch i lands on downlink port i+1 of distribution A01
-  // (its UPLINK-1) and A02 (UPLINK-2), inside each one's access-trunk range.
-  const dists = allDevices.filter(d => d.subLayer === 'distribution')
-  if (dists.length >= 1) {
-    allDevices.filter(d => d.subLayer === 'access').forEach((acc, i) => {
+  // Campus: the i-th access switch of a block lands on downlink port i+1 of both
+  // of that block's distribution switches, inside their access-trunk range.
+  for (const block of campusBlocks(allDevices)) {
+    block.access.forEach((acc, i) => {
       const ups = campusAccessUplinks(acc)
-      dists.slice(0, 2).forEach((dist, m) => {
+      block.dists.slice(0, 2).forEach((dist, m) => {
         if (i + 1 > campusDownlinkMax(dist, allDevices)) return
         out.push({
           a: { device: dist.hostname, iface: campusDownlinkPort(dist, i + 1) },
@@ -1078,16 +1077,20 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
 }
 
 /** Networks behind the firewall's inside, which it routes back to the handoffs. */
-export function firewallInsideNets(useCase: UseCase | '' = ''): Array<{ cidr: string; net: string; mask: string; label: string }> {
+export function firewallInsideNets(useCase: UseCase | '' = '', allDevices: BOMDevice[] = [], peer?: BOMDevice): Array<{ cidr: string; net: string; mask: string; label: string }> {
   return FABRIC_HANDOFF_USE_CASES.has(useCase)
     ? [
         { cidr: '10.10.0.0/16',  net: '10.10.0.0',  mask: '255.255.0.0', label: 'tenant subnets' },
         { cidr: '10.255.0.0/16', net: '10.255.0.0', mask: '255.255.0.0', label: 'fabric loopbacks' },
       ]
-    : [
-        { cidr: '<CHANGE-ME-site-data-subnet>', net: '<CHANGE-ME-site-data-network>', mask: '<CHANGE-ME-site-data-mask>', label: `VLAN ${CAMPUS_VLANS.data.id} ${CAMPUS_VLANS.data.name}` },
-        { cidr: CAMPUS_VLANS.mgmt.subnet, net: '10.255.99.0', mask: '255.255.255.0', label: 'campus MGMT' },
-      ]
+    : (peer ? [campusBlockOf(peer, allDevices)] : campusBlocks(allDevices)).flatMap(({ id, mgmt }) => {
+        // Each block's networks are reached only through its own pair.
+        const p = id === 1 ? 'site' : `block${id}`
+        return [
+          { cidr: `<CHANGE-ME-${p}-data-subnet>`, net: `<CHANGE-ME-${p}-data-network>`, mask: `<CHANGE-ME-${p}-data-mask>`, label: `VLAN ${CAMPUS_VLANS.data.id} ${CAMPUS_VLANS.data.name}` },
+          { cidr: mgmt.subnet, net: mgmt.net, mask: '255.255.255.0', label: 'campus MGMT' },
+        ]
+      })
 }
 
 /**
@@ -1196,8 +1199,8 @@ export function peerLinkPorts(dev: BOMDevice): string[] {
 }
 
 /**
- * The two uplinks of a campus access switch — UPLINK-1 to distribution A01,
- * UPLINK-2 to A02 (split, never a cross-chassis bundle, Y3) — on the SKU's
+ * The two uplinks of a campus access switch — UPLINK-1 to the first switch
+ * of its distribution block, UPLINK-2 to the second (split, never a cross-chassis bundle, Y3) — on the SKU's
  * UPLINK block (AP3). Arista and Juniper used host ports: the 720XP-48Y6's
  * Ethernet47/48 and the EX4400-48T's ge-0/0/46-47 are 1G RJ45 access ports,
  * while the BOM billed 25G optics for these runs. Arista's six SFP28 uplinks
@@ -1327,7 +1330,7 @@ export const ADDRESS_PLAN: AddressRange[] = [
     useCases: ['oran'] },
   { label: 'MLAG PEERING',       prefix: '10.253.0.0/16', purpose: '/31 per MLAG pair across the peer-link (Z7)' },
   { label: 'VTEP / vPC VIP',     prefix: '10.254.0.0/16', purpose: 'Anycast VTEP source and vPC virtual IP (X7)' },
-  { label: 'LOOPBACKS + MGMT SVI', prefix: '10.255.0.0/16', purpose: 'Router-IDs (spine .1.x, leaf .2.x, campus .3.x, WAN edge .4.x) and the campus management SVI (.99.x, HSRP VIP .99.254)' },
+  { label: 'LOOPBACKS + MGMT SVI', prefix: '10.255.0.0/16', purpose: 'Router-IDs (spine .1.x, leaf .2.x, campus .3.x, WAN edge .4.x) and the campus management SVIs (one /24 per distribution block from .99.0, gateway .254)' },
   { label: 'TENANT / SERVER',    prefix: '10.10.0.0/16',  purpose: 'Anycast gateway and tenant subnets behind the fabric; also the SD-WAN system-ip block at 10.10.101.x' },
 ]
 
@@ -1524,15 +1527,69 @@ export const CAMPUS_VLANS = {
   mgmt:  { id: 99, name: 'MGMT-NATIVE', subnet: '10.255.99.0/24', vip: '10.255.99.254' },
 } as const
 
+/** One distribution pair and the access switches homed to it (AQ13). */
+export interface CampusBlock {
+  /** 1-based block number. */
+  id: number
+  dists: BOMDevice[]
+  access: BOMDevice[]
+  /** The block's own management subnet: no Layer 2 joins two blocks. */
+  mgmt: { id: number; name: string; subnet: string; net: string; vip: string }
+}
+
 /**
- * A campus switch's management SVI address. Both tiers share one /24, so
- * access starts after the distribution block (AF3) — indexing each tier from
- * zero gave DIST-A01 and ACC-A01 the same address.
+ * The campus split into distribution blocks. Every access switch used to land
+ * on the FIRST distribution pair, however many the BOM had: a large campus put
+ * 134 links on a 48-port switch and left the other pairs empty. All pairs also
+ * answered for one management subnet and one gateway address, although nothing
+ * bridges them. Block 1 keeps the documented 10.255.99.0/24; block n uses
+ * 10.255.(98+n).0/24.
  */
-function campusMgmtIp(dev: BOMDevice, allDevices: BOMDevice[], idx: number): string {
-  const i = roleIndex(dev, allDevices, idx)
-  const nDist = allDevices.filter(d => d.subLayer === 'distribution').length
-  return roleIp('10.255.99.1', RoleSlot.CampusMgmt, dev.subLayer === 'distribution' ? i : nDist + i)
+export function campusBlocks(allDevices: BOMDevice[]): CampusBlock[] {
+  const dists = allDevices.filter(d => d.subLayer === 'distribution')
+  const access = allDevices.filter(d => d.subLayer === 'access')
+  const n = Math.max(1, Math.floor(dists.length / 2))
+  // Contiguous and even, so two access switches of one closet share a block.
+  const per = Math.max(2, 2 * Math.ceil(access.length / n / 2))
+  return Array.from({ length: n }, (_, i) => {
+    const base = `10.255.${CAMPUS_MGMT_OCTET + i}`
+    return {
+      id: i + 1,
+      dists: dists.slice(i * 2, i === n - 1 ? undefined : i * 2 + 2),
+      access: access.slice(i * per, i === n - 1 ? undefined : (i + 1) * per),
+      mgmt: { ...CAMPUS_VLANS.mgmt, subnet: `${base}.0/24`, net: `${base}.0`, vip: `${base}.254` },
+    }
+  })
+}
+const CAMPUS_MGMT_OCTET = 99
+
+export function campusBlockOf(dev: BOMDevice, allDevices: BOMDevice[]): CampusBlock {
+  const blocks = campusBlocks(allDevices)
+  return blocks.find(b => b.dists.some(d => d.id === dev.id) || b.access.some(d => d.id === dev.id)) ?? blocks[0]
+}
+
+/**
+ * A campus switch's management SVI address, in its own block's /24. Access
+ * starts after the block's distribution switches (AF3) — indexing each tier
+ * from zero gave DIST-A01 and ACC-A01 the same address.
+ */
+export function campusMgmtIp(dev: BOMDevice, allDevices: BOMDevice[], idx = 0): string {
+  const b = campusBlockOf(dev, allDevices)
+  const at = [...b.dists, ...b.access].findIndex(d => d.id === dev.id)
+  const host = at >= 0 ? at : idx
+  return b.id === 1 ? roleIp('10.255.99.1', RoleSlot.CampusMgmt, host) : ipAdd(b.mgmt.net, host + 1)
+}
+
+/** The distribution switches a campus access switch's two uplinks land on. */
+export function campusUplinkPeers(dev: BOMDevice, allDevices: BOMDevice[]): string[] {
+  const peers = campusBlockOf(dev, allDevices).dists.slice(0, 2).map(d => d.hostname)
+  return peers.length ? peers : ['distribution 1', 'distribution 2']
+}
+
+/** Site-assigned user addressing differs per block, so its placeholders do too. */
+function perBlockPlaceholders(cfg: string, dev: BOMDevice, allDevices: BOMDevice[]): string {
+  const { id } = campusBlockOf(dev, allDevices)
+  return id === 1 ? cfg : cfg.replace(/<CHANGE-ME-vlan(\d+)-/g, `<CHANGE-ME-block${id}-vlan$1-`)
 }
 
 // ── NX-OS Leaf ────────────────────────────────────────────────────────────────
@@ -2893,7 +2950,7 @@ function ciscoFtdFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
     : `!   Ethernet1/2  zone=INSIDE   ip=<CHANGE-ME-inside-ip>/<CHANGE-ME-inside-prefix>  desc=TRUSTED-LAN`
   const insideNets = isFabric
     ? '10.10.0.0/16 (tenant subnets), 10.255.0.0/16 (fabric loopbacks)'
-    : `<CHANGE-ME-site-data-subnet> (VLAN ${CAMPUS_VLANS.data.id} ${CAMPUS_VLANS.data.name}), ${CAMPUS_VLANS.mgmt.subnet} (campus MGMT)`
+    : firewallInsideNets(useCase, allDevices).map(n => `${n.cidr} (${n.label})`).join(', ')
   const dmzPort = 2 + Math.max(handoffs.length, 1)
   const failPort = dmzPort + 1
   const haLines = ha ? `!
@@ -2905,7 +2962,8 @@ function ciscoFtdFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
 !   both units: same model, same FTD version, registered to the same FMC` : `!
 ! [High Availability]  standalone — no HA peer in the design`
   const routingLines = handoffs.length
-    ? handoffs.map(h => `!   ${isFabric ? '10.10.0.0/16' : '<CHANGE-ME-site-data-subnet>'} via ${h.peerIp} (${h.peer.hostname}) — ECMP across the ${handoffs.length} handoff link(s)`).join('\n')
+    ? handoffs.flatMap(h => firewallInsideNets(useCase, allDevices, h.peer).map(n =>
+        `!   ${n.cidr} via ${h.peerIp} (${h.peer.hostname}) — ${n.label}, ECMP across the switches that carry it`)).join('\n')
     : '!   <CHANGE-ME-inside-net> via <CHANGE-ME-inside-gateway>'
 
   return `! ═══════════════════════════════════════════════════════════════
@@ -3144,7 +3202,7 @@ function paloAltoFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
 set network interface ethernet ${insideIfs[i]} comment "INSIDE: ${h.peer.hostname}"`).join('\n!\n')
     : `set network interface ethernet ethernet1/2 layer3 ipv4 addr primary ip-address <CHANGE-ME-inside-ip>/<CHANGE-ME-prefix>
 set network interface ethernet ethernet1/2 comment "INSIDE-CORP"`
-  const insideRoutes = handoffs.flatMap((h, i) => firewallInsideNets(useCase).map((n, ni) =>
+  const insideRoutes = handoffs.flatMap((h, i) => firewallInsideNets(useCase, allDevices, h.peer).map((n, ni) =>
     `set network virtual-router default routing-table ip static-route INSIDE-${ni + 1}-${i + 1} destination ${n.cidr}
 set network virtual-router default routing-table ip static-route INSIDE-${ni + 1}-${i + 1} nexthop ip-address ${h.peerIp}`)).join('\n')
   return `# ═══════════════════════════════════════════════════════════════
@@ -3639,8 +3697,9 @@ function iosxeCampusConfig(dev: BOMDevice, idx: number, appTypes: AppType[], all
   // from 0 within their own tier — so C-DIST-A01 and C-ACC-A01 were both
   // given 10.255.99.1. Two devices fighting for one management address, in
   // every campus design. Access starts after the distribution block (AF3).
-  const nDist = allDevices.filter(d => d.subLayer === 'distribution').length
-  const mgmtIdx = isDist ? idx : nDist + idx
+  const { mgmt } = campusBlockOf(dev, allDevices)
+  const mgmtIp = campusMgmtIp(dev, allDevices, idx)
+  const [upPeer1, upPeer2] = campusUplinkPeers(dev, allDevices)
   const { pairId, isPrimary, peerHostname } = haPairInfo(dev, idx, allDevices)
   const hasVoice = appTypes.includes('voice')
   const hasVideo = appTypes.includes('video')
@@ -3756,9 +3815,9 @@ ${voiceSvi}!
 ! 802.1X port failed closed. HSRP on Vlan99 now actually owns that address.
 interface Vlan99
   description MGMT
-  ip address ${roleIp('10.255.99.1', RoleSlot.CampusMgmt, mgmtIdx)} 255.255.255.0
+  ip address ${mgmtIp} 255.255.255.0
   standby version 2
-  standby 99 ip 10.255.99.254
+  standby 99 ip ${mgmt.vip}
   standby 99 priority ${hsrpPriority}
   standby 99 preempt delay minimum 60
 !
@@ -3788,7 +3847,7 @@ router ospf 1
   network <CHANGE-ME-vlan10-ip> <CHANGE-ME-wildcard> area 0
   ! Z4/C-7: the mgmt subnet was in NO network statement, so nothing outside
   ! the local VLAN could reach it — RADIUS, TACACS, syslog and NTP all dead.
-  network 10.255.99.0 0.0.0.255 area 0
+  network ${mgmt.net} 0.0.0.255 area 0
   area 0 authentication message-digest
 !
 ! ── DOWNLINK TRUNKS to access switches (C-2) ─────────────────────────────────
@@ -3854,9 +3913,9 @@ spanning-tree portfast bpduguard default
 ! ── MGMT SVI (Vlan99 — the mgmt plane sources from this; C-1) ────────────────
 interface Vlan99
   description MGMT
-  ip address ${roleIp('10.255.99.1', RoleSlot.CampusMgmt, mgmtIdx)} 255.255.255.0
+  ip address ${mgmtIp} 255.255.255.0
 !
-ip default-gateway 10.255.99.254
+ip default-gateway ${mgmt.vip}
 !
 ! ── DHCP SNOOPING / PORT SECURITY ─────────────────────────────────────────────
 ip dhcp snooping
@@ -3895,7 +3954,7 @@ ${igmpBlock}! ── UPLINKS to distribution (SPLIT trunks — one per dist memb
 ! pair are standalone chassis, so a cross-chassis LACP MEC would suspend a
 ! member (C-3). STP blocks one path; HSRP + RPVST handle failover.) ──────────
 interface ${accessUplink1}
-  description UPLINK-1 to distribution A01
+  description UPLINK-1 to ${upPeer1}
   switchport mode trunk
   switchport trunk native vlan 99
   switchport trunk allowed vlan 10${hasVoice ? ',20' : ''},99
@@ -3903,7 +3962,7 @@ interface ${accessUplink1}
   no shutdown
 !
 interface ${accessUplink2}
-  description UPLINK-2 to distribution A02
+  description UPLINK-2 to ${upPeer2 ?? upPeer1}
   switchport mode trunk
   switchport trunk native vlan 99
   switchport trunk allowed vlan 10${hasVoice ? ',20' : ''},99
@@ -3972,7 +4031,7 @@ function fortinetFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
         set type physical
         set role lan
     next`
-  const insideRoutes = handoffs.flatMap((h, i) => firewallInsideNets(useCase).map((n, ni) => `    edit ${10 + ni * 10 + i}
+  const insideRoutes = handoffs.flatMap((h, i) => firewallInsideNets(useCase, allDevices, h.peer).map((n, ni) => `    edit ${10 + ni * 100 + i}
         set dst ${n.net} ${n.mask}
         set gateway ${h.peerIp}
         set device "${insidePorts[i]}"
@@ -4156,7 +4215,8 @@ end
 function fortinetCampusConfig(dev: BOMDevice, idx: number, appTypes: AppType[] = [], allDevices: BOMDevice[] = []): string {
   const mgmtIp = campusMgmtIp(dev, allDevices, idx)
   idx = roleIndex(dev, allDevices, idx)
-  const { data, voice, mgmt } = CAMPUS_VLANS
+  const { data, voice } = CAMPUS_VLANS
+  const { mgmt } = campusBlockOf(dev, allDevices)
   const isDist = dev.subLayer === 'distribution'
   const role = isDist ? 'Campus Distribution (FortiSwitch)' : 'Campus Access (FortiSwitch)'
   const hasVoice = appTypes.includes('voice')
@@ -4264,7 +4324,7 @@ config router ospf
     end
     config network
         edit 1
-            set prefix 10.255.99.0 255.255.255.0
+            set prefix ${mgmt.net} 255.255.255.0
         next
         edit 9
             set prefix ${lo0ip} 255.255.255.255
@@ -4359,7 +4419,7 @@ end
 # ── Uplink trunks to distribution — split, one to each member (AP3) ─────────
 config switch interface${campusAccessUplinks(dev).map((u, i) => `
     edit "${u}"
-        set description "UPLINK-${i + 1} to distribution A0${i + 1}"
+        set description "UPLINK-${i + 1} to ${campusUplinkPeers(dev, allDevices)[i] ?? 'distribution'}"
         set native-vlan ${mgmt.id}
         set allowed-vlans ${allowed}
         set stp-state enabled
@@ -5087,7 +5147,8 @@ ${evpnActivate || '        ! No overlay peers'}
 function arubaCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [], appTypes: AppType[] = []): string {
   const mgmtIp = campusMgmtIp(dev, allDevices, idx)
   idx = roleIndex(dev, allDevices, idx)
-  const { data, voice, mgmt } = CAMPUS_VLANS
+  const { data, voice } = CAMPUS_VLANS
+  const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
   const allowed = [data.id, ...(hasVoice ? [voice.id] : []), mgmt.id].join(',')
   const isDist = dev.subLayer === 'distribution'
@@ -5197,14 +5258,14 @@ interface 1/1/1-1/1/${dev.ports || 48}
 ! cluster, so a single LACP bundle across both would suspend a member (Y3).
 interface 1/1/${upStart}
     no shutdown
-    description UPLINK-1
+    description UPLINK-1 to ${campusUplinkPeers(dev, allDevices)[0]}
     no routing
     vlan trunk native ${mgmt.id}
     vlan trunk allowed ${allowed}
 !
 interface 1/1/${upStart + 1}
     no shutdown
-    description UPLINK-2
+    description UPLINK-2 to ${campusUplinkPeers(dev, allDevices)[1] ?? 'distribution'}
     no routing
     vlan trunk native ${mgmt.id}
     vlan trunk allowed ${allowed}
@@ -5459,7 +5520,7 @@ function extremeExosConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
   // the leaf branch (eBGP, VXLAN, the SERVERS tenant VLAN) and never trunked
   // the Data/Voice VLANs its own access switches carried.
   if (dev.subLayer === 'distribution' || dev.subLayer === 'access') {
-    return extremeCampusConfig(dev, idx, allDevices, appTypes)
+    return perBlockPlaceholders(extremeCampusConfig(dev, idx, allDevices, appTypes), dev, allDevices)
   }
   idx = roleIndex(dev, allDevices, idx)
   const segs = overlaySegments(appTypes)
@@ -5627,7 +5688,8 @@ function extremeCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[
   idx = roleIndex(dev, allDevices, idx)
   const isDist = dev.subLayer === 'distribution'
   const { isPrimary, peerHostname } = haPairInfo(dev, idx, allDevices)
-  const { data, voice, mgmt } = CAMPUS_VLANS
+  const { data, voice } = CAMPUS_VLANS
+  const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
   const ports = dev.ports || 48
   const upStart = ports + 1
@@ -5664,6 +5726,7 @@ configure stpd s0 ports edge-safeguard enable 1-${ports}
 # ── Split uplinks, one to each distribution switch (the pair is not stacked,
 # so one LACP bundle across both would suspend a member) ──────────────────
 ${trunk(`${upStart}-${upStart + 1}`)}
+${campusUplinkPeers(dev, allDevices).map((h, i) => `configure ports ${upStart + i} description-string "UPLINK-${i + 1}: ${h}"`).join('\n')}
 #
 # ── Management SVI ───────────────────────────────────────────────────────────
 configure vlan ${mgmt.name} ipaddress ${mgmtIp} 255.255.255.0
@@ -6210,7 +6273,8 @@ function juniperCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[
   const isDist = dev.subLayer === 'distribution'
   const role = isDist ? 'Campus Distribution' : 'Campus Access'
   const { isPrimary } = haPairInfo(dev, idx, allDevices)
-  const { data, voice, mgmt } = CAMPUS_VLANS
+  const { data, voice } = CAMPUS_VLANS
+  const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
   // AN7: the router-id used to be 10.254.x — the anycast VTEP / vPC VIP
   // block — and access switches carried one too. Campus router-ids live in
@@ -6278,7 +6342,7 @@ set interfaces interface-range EDGE unit 0 family ethernet-switching interface-m
 set interfaces interface-range EDGE unit 0 family ethernet-switching vlan members ${data.name}
 ${hasVoice ? `set switch-options voip interface access-ports vlan ${voice.name}
 ` : ''}!
-${campusAccessUplinks(dev).map((u, i) => `set interfaces ${u} description "UPLINK-${i + 1} to distribution A0${i + 1}"
+${campusAccessUplinks(dev).map((u, i) => `set interfaces ${u} description "UPLINK-${i + 1} to ${campusUplinkPeers(dev, allDevices)[i] ?? 'distribution'}"
 set interfaces ${u} unit 0 family ethernet-switching interface-mode trunk
 set interfaces ${u} unit 0 family ethernet-switching vlan members ${trunkMembers}
 set interfaces ${u} native-vlan-id ${mgmt.id}`).join('\n')}`
@@ -6424,7 +6488,7 @@ set interfaces ${ifOf(r.unit)} unit 0 family inet address ${r.addr}`).join('\n')
     : phys.map(r => `set interfaces ${r.node0} unit 0 description "${r.desc}"
 set interfaces ${r.node0} unit 0 family inet address ${r.addr}`).join('\n')
   const zoneLines = ['TRUST', 'UNTRUST', 'DMZ'].flatMap(z => phys.filter(r => r.zone === z).map(r => `set security zones security-zone ${z} interfaces ${r.name}`)).join('\n')
-  const routes = handoffs.flatMap(h => firewallInsideNets(useCase).map(n => `set routing-options static route ${n.cidr} next-hop ${h.peerIp}`)).join('\n')
+  const routes = handoffs.flatMap(h => firewallInsideNets(useCase, allDevices, h.peer).map(n => `set routing-options static route ${n.cidr} next-hop ${h.peerIp}`)).join('\n')
   const fab0 = prof?.fabric ?? ['xe-0/0/2']
   const clusterBlock = clustered ? `
 # ── CHASSIS CLUSTER (AN10, per Juniper's chassis-cluster guide) ────────────
@@ -6589,7 +6653,8 @@ function aristaCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[]
   idx = roleIndex(dev, allDevices, idx)
   const isDist = dev.subLayer === 'distribution'
   const role = isDist ? 'Campus Distribution' : 'Campus Access'
-  const { data, voice, mgmt } = CAMPUS_VLANS
+  const { data, voice } = CAMPUS_VLANS
+  const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
   // AN7: was 10.254.x (the VTEP / vPC VIP block), on access switches too.
   const lo0ip = roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
@@ -6672,13 +6737,13 @@ ${hasVoice ? `   switchport phone vlan ${voice.id}
    spanning-tree bpduguard enable
 !
 interface ${campusAccessUplinks(dev)[0]}
-   description "UPLINK-TO-DIST-1"
+   description "UPLINK-1 to ${campusUplinkPeers(dev, allDevices)[0]}"
    switchport mode trunk
    switchport trunk native vlan ${mgmt.id}
    switchport trunk allowed vlan ${allowed}
 !
 interface ${campusAccessUplinks(dev)[1]}
-   description "UPLINK-TO-DIST-2"
+   description "UPLINK-2 to ${campusUplinkPeers(dev, allDevices)[1] ?? 'distribution'}"
    switchport mode trunk
    switchport trunk native vlan ${mgmt.id}
    switchport trunk allowed vlan ${allowed}`
@@ -8211,21 +8276,21 @@ export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '
   if (v === 'Cisco'     && l === 'wan-edge')                         return iosxeWanConfig(dev, idx, allDevices)
   if (v === 'Cisco'     && l === 'spine')                            return nxosSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures, storage)
   if (v === 'Cisco'     && l === 'leaf')                             return nxosLeafConfig(dev, idx, needsRoce, allDevices, protoFeatures, useCase === 'multisite', appTypes)
-  if (v === 'Cisco'     && (l === 'distribution' || l === 'access')) return iosxeCampusConfig(dev, idx, appTypes, allDevices)
+  if (v === 'Cisco'     && (l === 'distribution' || l === 'access')) return perBlockPlaceholders(iosxeCampusConfig(dev, idx, appTypes, allDevices), dev, allDevices)
   if (v === 'Arista'    && l === 'spine')                            return aristaSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures, storage)
   if (v === 'Arista'    && l === 'leaf')                             return aristaLeafConfig(dev, idx, needsRoce, allDevices, protoFeatures, useCase === 'multisite', appTypes)
-  if (v === 'Arista'    && (l === 'distribution' || l === 'access')) return aristaCampusConfig(dev, idx, allDevices, appTypes)
+  if (v === 'Arista'    && (l === 'distribution' || l === 'access')) return perBlockPlaceholders(aristaCampusConfig(dev, idx, allDevices, appTypes), dev, allDevices)
   if (v === 'Juniper'   && l === 'spine')                            return juniperSpineConfig(dev, idx, protoFeatures, needsRoce, allDevices, storage)
   if (v === 'Juniper'   && l === 'leaf')                             return juniperLeafConfig(dev, idx, useCase === 'multisite', protoFeatures, needsRoce, appTypes, allDevices)
-  if (v === 'Juniper'   && (l === 'distribution' || l === 'access')) return juniperCampusConfig(dev, idx, allDevices, appTypes)
+  if (v === 'Juniper'   && (l === 'distribution' || l === 'access')) return perBlockPlaceholders(juniperCampusConfig(dev, idx, allDevices, appTypes), dev, allDevices)
   if (v === 'Juniper'   && l === 'firewall')                         return juniperSrxConfig(dev, idx, useCase, allDevices)
   if (v === 'Juniper'   && l === 'wan-edge')                         return juniperWanConfig(dev, idx, allDevices)
   if (v === 'Nokia'     && (l === 'spine' || l === 'leaf'))          return nokiaSrLinuxConfig(dev, idx, useCase === 'multisite', protoFeatures, needsRoce, allDevices, appTypes)
   if (v === 'Fortinet'  && l === 'firewall')                         return fortinetFirewallConfig(dev, idx, useCase, allDevices)
-  if (v === 'Fortinet'  && (l === 'distribution' || l === 'access')) return fortinetCampusConfig(dev, idx, appTypes, allDevices)
+  if (v === 'Fortinet'  && (l === 'distribution' || l === 'access')) return perBlockPlaceholders(fortinetCampusConfig(dev, idx, appTypes, allDevices), dev, allDevices)
   if (v === 'Dell EMC'  && (l === 'spine' || l === 'leaf'))          return dellOs10SwitchConfig(dev, idx, needsRoce, allDevices, appTypes, useCase)
   if (v === 'HPE Aruba' && (l === 'spine' || l === 'leaf'))          return arubaFabricConfig(dev, idx, allDevices, needsRoce, appTypes, useCase)
-  if (v === 'HPE Aruba')                                             return arubaCampusConfig(dev, idx, allDevices, appTypes)
+  if (v === 'HPE Aruba')                                             return perBlockPlaceholders(arubaCampusConfig(dev, idx, allDevices, appTypes), dev, allDevices)
   if (v === 'NVIDIA'    && (l === 'spine' || l === 'leaf'))          return nvidiaSpectrumConfig(dev, idx, needsRoce, allDevices, useCase, appTypes)
   if (v === 'Extreme Networks')                                      return extremeExosConfig(dev, idx, allDevices, appTypes, useCase)
   return genericConfig(dev)

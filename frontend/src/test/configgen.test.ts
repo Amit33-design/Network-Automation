@@ -651,8 +651,8 @@ describe('Campus distribution/access config (Enterprise upgrade A3)', () => {
   it('Cisco campus access uses SPLIT uplinks (Y3/C-3 — a cross-chassis LACP MEC to two standalone dist chassis would suspend a member)', () => {
     const dev0 = makeDevice({ hostname: 'TST-ACC-A01', vendor: 'Cisco', subLayer: 'access', ports: 48 })
     const cfg0 = generateConfig(dev0, 0, 'campus')
-    expect(cfg0).toContain('description UPLINK-1 to distribution A01')
-    expect(cfg0).toContain('description UPLINK-2 to distribution A02')
+    expect(cfg0).toMatch(/description UPLINK-1 to \S+/)
+    expect(cfg0).toMatch(/description UPLINK-2 to \S+/)
     // no cross-chassis port-channel on the access uplinks
     expect(cfg0).not.toContain('UPLINK-TO-DISTRIBUTION-PAIR (MEC)')
     expect(cfg0).not.toMatch(/UPLINK[\s\S]{0,120}channel-group/)

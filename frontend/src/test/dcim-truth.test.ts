@@ -189,8 +189,8 @@ describe('campus access uplinks and distribution downlinks (AP3)', () => {
     const acc = devices.find(d => d.subLayer === 'access')!
     const downlinks = [...configs[dist.id].matchAll(/edit "port(\d+)"\n\s+set native-vlan 99\n\s+set allowed-vlans/g)].length
     expect(downlinks).toBeGreaterThan(1)
-    expect(configs[acc.id]).toContain('UPLINK-1 to distribution A01')
-    expect(configs[acc.id]).toContain('UPLINK-2 to distribution A02')
+    expect(configs[acc.id]).toMatch(/UPLINK-1 to \S+-DIST-A01/)
+    expect(configs[acc.id]).toMatch(/UPLINK-2 to \S+-DIST-A02/)
     expect([...configs[acc.id].matchAll(/set security-mode 802\.1X/g)].length).toBe(acc.ports || 48)
   })
 })

@@ -7,7 +7,7 @@ import { HLDTopologyDiagram } from '@/components/HLDTopologyDiagram'
 import { LLDTopologyDiagram } from '@/components/LLDTopologyDiagram'
 import { RackElevation, computeRackLayout, rackRedundancy } from '@/components/RackElevation'
 import { formatUSD, cn } from '@/lib/utils'
-import { haPairInfo, DCI_RT_ASN, CAMPUS_VLANS, fabricOverlay, generateAllConfigs } from '@/lib/configgen'
+import { haPairInfo, DCI_RT_ASN, CAMPUS_VLANS, campusBlockOf, fabricOverlay, generateAllConfigs } from '@/lib/configgen'
 import { routingDesign, routePropagation, type BgpRow } from '@/lib/routing-design'
 import { physicalLinkRows, mermaidDiagram } from '@/lib/plant-view'
 import { cableGraph, failureImpact, pathsFrom } from '@/lib/failure-sim'
@@ -160,7 +160,7 @@ export function genComputedTopology(useCase: string, devices: BOMDevice[], appTy
         // User subnets belong to the site; only the management VIP is fixed (AN7).
         { v: CAMPUS_VLANS.data, vip: 'set on site' },
         ...(hasVoice ? [{ v: CAMPUS_VLANS.voice, vip: 'set on site' }] : []),
-        { v: CAMPUS_VLANS.mgmt, vip: CAMPUS_VLANS.mgmt.vip },
+        { v: CAMPUS_VLANS.mgmt, vip: campusBlockOf(dev, devices).mgmt.vip },
       ]
       for (const { v, vip } of vips) {
         fhrpVips.push({ pairId, proto: fhrpKind(configs[dev.id] ?? '') ?? 'FHRP', vlan: String(v.id), name: v.name, vip, primary: dev.hostname, secondary: peer.hostname })
@@ -1035,7 +1035,7 @@ export function Step4NetworkDesign() {
                                 ? <span className="text-green-400 text-base" title={path.join(' → ')}>✓</span>
                                 : cabled
                                   ? <span className="text-red-400 text-base" title="Path lost">✗</span>
-                                  : <span className="text-gray-500" title="No cabled path in this design: reached over a provider or cloud network, or not connected">n/c</span>
+                                  : <span className="text-gray-500" title="No cabled path in this design: reached through the firewalls or a provider network, or not connected">n/c</span>
                               }
                             </td>
                           )

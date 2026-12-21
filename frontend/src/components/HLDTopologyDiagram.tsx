@@ -3,7 +3,7 @@ import type { AppType, BOMDevice, DeviceMetrics, UseCase } from '@/types'
 import { formatUptime } from '@/lib/utils'
 import {
   generateAllConfigs, fabricInterfaceView, physicalPortMap, borderLeaves, peerLinkPorts,
-  CAMPUS_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN,
+  CAMPUS_VLANS, campusBlockOf, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN,
 } from '@/lib/configgen'
 import { buildCabling, LAYER_ADJACENCY } from '@/lib/bom'
 import { designFacts, codeOnlyConfigs, configAsn, pairTech, fhrpKind, nodeFeatures, fabricCaption } from '@/lib/design-caption'
@@ -450,7 +450,7 @@ export function buildDesignTopology(
         mlagPairId: peer ? Math.floor(ti / 2) + 1 : undefined,
         mlagPeerLabel: peer?.hostname,
         pairTech: d.subLayer === 'distribution' ? (pt ?? 'Peer-link') : pt,
-        fhrpVip: fh ? CAMPUS_VLANS.mgmt.vip : undefined,
+        fhrpVip: fh ? campusBlockOf(d, devices).mgmt.vip : undefined,
         fhrpLabel: fh ? `${fh} VIP (Vlan${CAMPUS_VLANS.mgmt.id} mgmt)` : undefined,
       }))
       shown.set(d.hostname, d)

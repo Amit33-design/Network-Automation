@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
-import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
+import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
 import { LAYER_ADJACENCY } from '@/lib/bom'
 import { designFacts, codeOnlyConfigs, tierCaption, campusEndpointCaption, featuresOf, overlayLines } from '@/lib/design-caption'
 import { tierIcon } from '@/components/icons'
@@ -304,12 +304,12 @@ function buildCampusLLD(devices: BOMDevice[], sc: string): LLDTopo {
   }))
   const dXs = xCenter(Math.max(1, shownDist.length), 30, NW)
   const distNodes = shownDist.map((d, i) => mkNode(`dist${i}`, d.hostname, d.model, 'distribution', d.vendor, dXs[i], Y.dist, NW, 130, {
-    interfaces: ifaces(d), configLines: [`VLAN ${data.id} SVI + FHRP`, `VLAN ${mgmt.id} mgmt · VIP ${mgmt.vip}`, 'OSPF area 0'],
+    interfaces: ifaces(d), configLines: [`VLAN ${data.id} SVI + FHRP`, `VLAN ${mgmt.id} mgmt · VIP ${campusBlockOf(d, devices).mgmt.vip}`, 'OSPF area 0'],
     services: ['OSPF', 'FHRP', 'STP root'],
   }))
   const aXs = xCenter(Math.max(1, shownAcc.length), 30, NW)
   const accNodes = shownAcc.map((d, i) => mkNode(`acc${i}`, d.hostname, d.model, 'access', d.vendor, aXs[i], Y.access, NW, 110, {
-    interfaces: ifaces(d), configLines: [`VLAN ${data.id} access · 802.1X`, `Default → ${mgmt.vip}`], services: ['802.1X', 'PoE'],
+    interfaces: ifaces(d), configLines: [`VLAN ${data.id} access · 802.1X`, `Default → ${campusBlockOf(d, devices).mgmt.vip}`], services: ['802.1X', 'PoE'],
   }))
   const nodeOf = new Map<string, LLDNode>()
   ;[...shownFws, ...shownDist, ...shownAcc].forEach((d, i) => nodeOf.set(d.hostname, [...fwNodes, ...distNodes, ...accNodes][i]))
@@ -319,10 +319,8 @@ function buildCampusLLD(devices: BOMDevice[], sc: string): LLDTopo {
   for (const d of shownDist) for (const h of fabricInterfaceView(d, devices, 'campus').filter(i => i.kind === 'handoff' && i.peer && shownHosts.has(i.peer))) {
     links.push(mkLink(nodeOf.get(h.peer!)!.id, nodeOf.get(d.hostname)!.id, 'inside', h.name, '', 'Routed handoff', { subnet: h.ip }))
   }
-  // Access uplinks: UPLINK-1 / UPLINK-2 to the first distribution pair, as the
-  // access configs describe them.
-  const pair = shownDist.slice(0, 2)
-  for (const a of shownAcc) pair.forEach((d, k) => links.push(mkLink(nodeOf.get(d.hostname)!.id, nodeOf.get(a.hostname)!.id, 'downlink trunk', `UPLINK-${k + 1}`, '', `Trunk · native ${mgmt.id}`)))
+  // Access uplinks: UPLINK-1 / UPLINK-2 to the switch's own distribution pair.
+  for (const a of shownAcc) campusUplinkPeers(a, devices).forEach((h, k) => nodeOf.has(h) && links.push(mkLink(nodeOf.get(h)!.id, nodeOf.get(a.hostname)!.id, 'downlink trunk', `UPLINK-${k + 1}`, '', `Trunk · native ${mgmt.id}`)))
 
   const more = (shown: number, all: number, what: string) => all > shown ? ` (showing ${shown} of ${all} ${what})` : ''
   return {

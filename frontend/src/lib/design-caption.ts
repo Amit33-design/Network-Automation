@@ -7,7 +7,7 @@
  */
 import type { BOMDevice } from '@/types'
 import { extractFacts, factPlatform, type DeviceFacts } from '@/lib/config-facts'
-import { CAMPUS_VLANS, STORAGE_SEGMENTS, TENANT_OVERLAY } from '@/lib/configgen'
+import { CAMPUS_VLANS, campusBlocks, STORAGE_SEGMENTS, TENANT_OVERLAY } from '@/lib/configgen'
 import { stripComments } from '@/lib/config-text'
 
 /**
@@ -173,7 +173,10 @@ export function tierCaption(
     case 'distribution': {
       if (underlay) parts.push(underlay === 'OSPF' ? 'OSPF area 0' : underlay)
       const fh = fhrpKind(text)
-      if (fh) parts.push(`${fh} VIP ${CAMPUS_VLANS.mgmt.vip} on VLAN ${CAMPUS_VLANS.mgmt.id}`)
+      if (fh) {
+        const n = campusBlocks(tier).length
+        parts.push(`${fh} VIP ${CAMPUS_VLANS.mgmt.vip}${n > 1 ? ` (one per pair, ${n} pairs)` : ''} on VLAN ${CAMPUS_VLANS.mgmt.id}`)
+      }
       parts.push(`L3 gateway for VLAN ${CAMPUS_VLANS.data.id}`)
       break
     }
