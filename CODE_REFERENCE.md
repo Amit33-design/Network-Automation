@@ -699,6 +699,7 @@ JWT, optional `/api/auth/totp-verify` MFA step) and **local demo profiles**
   `Gap G-A9` describe block of `test/configgen.test.ts`.
 
 ### Storage networking + lossless QoS (G-A11, reworked in AQ8)
+- **DC overlay plan (AQ9)** — `overlaySegments(appTypes)` / `STORAGE_SEGMENTS` / `TENANT_OVERLAY` in `configgen.ts` are the only definition of the bridged segments (VLAN, VNI, route-target, gateway placeholder); all 8 leaf generators, `ipam.ts` (`genVLANs`/`genVNIs(useCase, devices, appTypes)`) and `design-caption.ts` `overlayLines(cfg)` use it. `fabricOverlay(useCase, devices, appTypes)` says what a design really runs (none on a Cumulus GPU fabric, no L3VNI on EXOS). `evpnMhLeafAsn` — one ASN per leaf on vendors without a peer-link.
 - **`FABRIC_QOS`** (exported) — RoCE DSCP 26, CNP 48, TCP storage 18; one plan for every vendor.
 - **`qosPortMax(dev, allDevices)`** — last port the lossless policy covers: host block AND fabric uplinks.
 - **`nxosStorageBlock` / `aristaStorageBlock(appTypes)`** — VLAN 201 (iSCSI) / 202 (NVMe-oF) + SVIs only.

@@ -2,7 +2,7 @@ import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
 import { LAYER_ADJACENCY } from '@/lib/bom'
-import { designFacts, codeOnlyConfigs, tierCaption, campusEndpointCaption, featuresOf } from '@/lib/design-caption'
+import { designFacts, codeOnlyConfigs, tierCaption, campusEndpointCaption, featuresOf, overlayLines } from '@/lib/design-caption'
 import { tierIcon } from '@/components/icons'
 import { CloseButton } from '@/components/ui/CloseButton'
 
@@ -227,7 +227,7 @@ function buildDCLLD(devices: BOMDevice[], sc: string, useCase = 'dc'): LLDTopo {
   const lfXs = xCenter(Math.max(1, shownLeaves.length), 30, LW)
   const lfNodes = shownLeaves.map((d, i) => mkNode(`lf${i}`, d.hostname, d.model, 'leaf', d.vendor, lfXs[i], Y.leaf, LW, 140, {
     interfaces: ifaces(d, shownHosts),
-    configLines: [...(pureL3 ? ['eBGP unnumbered · ECMP'] : [`VLAN ${t.vlan} → VNI ${t.l2vni}`, `${t.vrf} · L3VNI ${t.l3vni}`]),
+    configLines: [...(pureL3 ? ['eBGP unnumbered · ECMP'] : []),
       ...(border.some(b => b.id === d.id) ? ['Border leaf — firewall handoff'] : [])],
     services: pureL3 ? ['eBGP', 'ECMP'] : ['VXLAN', 'BGP EVPN', 'Anycast GW'],
   }))
@@ -576,7 +576,11 @@ export function buildLLDTopology(devices: BOMDevice[], useCase: string, sc: stri
     if (z.id === 'z-ep') return { ...z, sublabel: campusEndpointCaption(devices, cfgs) }
     if (z.id === 'z-srv') {
       const lossless = devices.some(d => d.subLayer === 'leaf' && facts.get(d.id)?.pfc.state === 'present')
-      return { ...z, sublabel: z.sublabel.replace(/ · PFC priority 3 lossless$/, '') + (lossless ? ' · PFC priority 3 lossless' : '') }
+      const leafText = devices.filter(d => d.subLayer === 'leaf').map(d => cfgs[d.id] ?? '').join('\n')
+      const o = overlayLines(leafText)
+      const base = z.sublabel.replace(/ · PFC priority 3 lossless$/, '')
+        .replace(' · anycast gateway', o.l3 ? ' · anycast gateway' : ' · no tenant gateway')
+      return { ...z, sublabel: base + (o.l2.length > 1 ? ` · storage VLANs ${o.l2.slice(1).map(l => l.split(' ')[1]).join('/')} tagged` : '') + (lossless ? ' · PFC priority 3 lossless' : '') }
     }
     const tier = ZONE_TIER[z.id]
     const caption = tier ? tierCaption(tier, devices, cfgs, facts) : undefined
@@ -588,9 +592,24 @@ export function buildLLDTopology(devices: BOMDevice[], useCase: string, sc: stri
     const d = byHost.get(n.hostname)
     if (!d || d.subLayer.startsWith('cloud-') || !cfgs[d.id]) return n
     const services = featuresOf(d, cfgs, facts, border.has(d.id) && (useCase === 'dc' || useCase === 'multisite'))
-    return services.length ? { ...n, services } : n
+    const vtep = d.subLayer === 'leaf' && facts.get(d.id)?.vxlan.state === 'present'
+    const o = vtep ? overlayLines(cfgs[d.id]) : undefined
+    const configLines = o ? [...o.l2, ...(o.l3 ? [o.l3] : []), ...(n.configLines ?? [])] : n.configLines
+    return { ...n, configLines, services: services.length ? services : n.services }
   })
   return { ...topo, zones, nodes }
+}
+
+/** Zone captions wrap inside the left column, clear of the title and nodes. */
+const LEFT_CHARS = 34
+function wrapText(text: string, max: number): string[] {
+  const lines: string[] = []
+  for (const word of text.split(' ')) {
+    const last = lines[lines.length - 1]
+    if (last !== undefined && last.length + 1 + word.length <= max) lines[lines.length - 1] = `${last} ${word}`
+    else lines.push(word)
+  }
+  return lines
 }
 
 // ─── SVG link path ────────────────────────────────────────────────────────────
@@ -666,7 +685,7 @@ export function LLDTopologyDiagram({ devices, useCase = 'dc', siteCode = '', app
                 {z.label}
               </text>
               <text x={10} y={z.yStart + 32} fill="#CBD5E1" fontSize={7} fontWeight="500" opacity={0.9}>
-                {z.sublabel}
+                {wrapText(z.sublabel, LEFT_CHARS).map((line, i) => <tspan key={i} x={10} dy={i ? 9 : 0}>{line}</tspan>)}
               </text>
               <line x1={LEFT_W - 4} y1={z.yStart} x2={LEFT_W - 4} y2={z.yEnd}
                 stroke={z.stroke} strokeWidth={0.5} opacity={0.5} />
@@ -800,7 +819,7 @@ export function LLDTopologyDiagram({ devices, useCase = 'dc', siteCode = '', app
                 ))}
 
                 {/* Config lines */}
-                {node.configLines.slice(0, 2).map((line, i) => (
+                {node.configLines.slice(0, Math.floor((node.h - 48 - Math.min(node.interfaces.length, 3) * 11) / 10) + 1).map((line, i) => (
                   <text key={line} x={6} y={42 + Math.min(node.interfaces.length, 3) * 11 + i * 10}
                     fill="#CBD5E1" fontSize={5.5} opacity={0.9}>
                     {line.length > 40 ? line.slice(0, 40) + '…' : line}

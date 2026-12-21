@@ -409,6 +409,13 @@ export function haPairInfo(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
 }
 
 /**
+ * Leaf ASN on vendors that multihome with EVPN Ethernet segments (no
+ * peer-link): one per leaf. Pairs that share a VTEP (vPC, MLAG, VLT) share one
+ * ASN instead and sync state over their peer-link.
+ */
+const evpnMhLeafAsn = (idx: number) => 65001 + idx
+
+/**
  * What a leaf pair shares when it multihomes servers (AP5): the pair's
  * anycast VTEP address (the VLT / MLAG peers present ONE tunnel endpoint, so
  * a multihomed server's MACs sit behind one next-hop), the /31 for the
@@ -1463,6 +1470,45 @@ export const TENANT_OVERLAY = {
 
 export const DCI_RT_ASN = 65100
 
+/** One bridged segment of the DC tenant overlay (a VLAN stretched over a VNI). */
+export interface OverlaySegment {
+  vlan: number
+  name: string
+  l2vni: number
+  /** Fabric-wide route-target, `asn:vni`. */
+  rt: string
+  /** Shared anycast gateway address, and the leaf's own address where the NOS needs one. */
+  gw: string
+  ownIp: string
+}
+
+const seg = (vlan: number, name: string, l2vni: number, key: string): OverlaySegment =>
+  ({ vlan, name, l2vni, rt: `65000:${l2vni}`, gw: `<CHANGE-ME-${key}-anycast-gw>`, ownIp: `<CHANGE-ME-${key}-svi-ip>` })
+
+const SERVER_SEGMENT = seg(TENANT_OVERLAY.vlan, TENANT_OVERLAY.vlanName, TENANT_OVERLAY.l2vni, 'tenant')
+
+/** Storage segments, present when the storage workload is selected (AQ9). */
+export const STORAGE_SEGMENTS: readonly OverlaySegment[] = [
+  seg(201, 'STORAGE-ISCSI', 10201, 'iscsi'),
+  seg(202, 'STORAGE-NVMEOF', 10202, 'nvmeof'),
+]
+
+/** The segments every VTEP of a fabric carries. */
+export function overlaySegments(appTypes: readonly AppType[] = []): OverlaySegment[] {
+  return appTypes.includes('storage') ? [SERVER_SEGMENT, ...STORAGE_SEGMENTS] : [SERVER_SEGMENT]
+}
+
+/**
+ * What overlay a design's leaves really run, for the IPAM export and the
+ * diagrams. A Cumulus GPU fabric is pure L3 (Y6) and has no segments; EXOS
+ * gets the L2VNIs but no tenant VRF gateway or L3VNI (see extremeExosConfig).
+ */
+export function fabricOverlay(useCase: UseCase | '', devices: BOMDevice[], appTypes: readonly AppType[] = []): { segments: OverlaySegment[]; l3: boolean } {
+  const leaf = devices.find(d => d.subLayer === 'leaf')
+  if (leaf?.vendor === 'NVIDIA' && useCase === 'gpu') return { segments: [], l3: false }
+  return { segments: overlaySegments(appTypes), l3: leaf?.vendor !== 'Extreme Networks' }
+}
+
 /**
  * The campus VLAN plan (AN7), one constant for every campus generator and for
  * the IPAM export. Each vendor used to invent its own — Cisco 10/20/99, Arista
@@ -1494,6 +1540,7 @@ function campusMgmtIp(dev: BOMDevice, allDevices: BOMDevice[], idx: number): str
 function nxosLeafConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = [], isMultisite = false, appTypes: AppType[] = []): string {
   const storage = appTypes.includes('storage')
   idx = roleIndex(dev, allDevices, idx)
+  const segs = overlaySegments(appTypes)
   // Z5/M-6: PAIR-based ASN — both vPC members share one AS (parity with the
   // Arista Y4 fix). With different ASNs the pair's shared anycast VTEP is
   // advertised from two ASes, so remote leaves see it as two distinct origins.
@@ -1582,9 +1629,9 @@ ${fwSegs.map(g => `  ip route 0.0.0.0/0 ${g.fwIp}`).join('\n')}
   const dciL3RtLines = isMultisite ? `
     route-target import ${DCI_RT_ASN}:50000 evpn
     route-target export ${DCI_RT_ASN}:50000 evpn` : ''
-  const dciL2RtLines = isMultisite ? `
-    route-target import ${DCI_RT_ASN}:10010
-    route-target export ${DCI_RT_ASN}:10010` : ''
+  const dciL2RtLines = (vni: number) => isMultisite ? `
+    route-target import ${DCI_RT_ASN}:${vni}
+    route-target export ${DCI_RT_ASN}:${vni}` : ''
   const dciComment = isMultisite ? `
 ! Multisite DCI: site-local routes use auto RTs (per-site ASN scope); the
 ! explicit ${DCI_RT_ASN}:<vni> RTs below are the shared DCI namespace stretched
@@ -1657,9 +1704,9 @@ vrf context TENANT-A
     route-target import 65000:50000 evpn
     route-target export 65000:50000 evpn${dciL3RtLines}
 !
-vlan 10
-  name SERVERS
-  vn-segment 10010
+${segs.map(g => `vlan ${g.vlan}
+  name ${g.name}
+  vn-segment ${g.l2vni}`).join('\n')}
 vlan 900
   name L3VNI-TENANT-A
   vn-segment 50000
@@ -1668,12 +1715,14 @@ vlan 900
 fabric forwarding anycast-gateway-mac 0000.0aaa.0001
 !
 ! Tenant SVI — same anycast IP on every leaf (edit subnet per tenant/VNI).
-interface Vlan10
+${segs.map(g => `interface Vlan${g.vlan}
+  description ${g.name}
   no shutdown
+  mtu 9216
   vrf member TENANT-A
-  ip address <CHANGE-ME-tenant-anycast-gw>/24
+  ip address ${g.gw}/24
   fabric forwarding mode anycast-gateway
-!
+!`).join('\n')}
 ! L3VNI core SVI — inter-VNI (symmetric IRB) routing for VRF TENANT-A.
 interface Vlan900
   no shutdown
@@ -1759,16 +1808,16 @@ interface nve1
   no shutdown
   host-reachability protocol bgp
   source-interface loopback1
-  member vni 10010
-    ingress-replication protocol bgp
+${segs.map(g => `  member vni ${g.l2vni}
+    ingress-replication protocol bgp`).join('\n')}
   member vni 50000 associate-vrf
 !
 ! ── EVPN MAC-VRF (L2VNI route-targets) ───────────────────────────────────────
 evpn
-  vni 10010 l2
+${segs.map(g => `  vni ${g.l2vni} l2
     rd auto
-    route-target import 65000:10010
-    route-target export 65000:10010${dciL2RtLines}
+    route-target import ${g.rt}
+    route-target export ${g.rt}${dciL2RtLines(g.l2vni)}`).join('\n')}
 !
 ! ── UPLINKS (topology-driven from BOM port-math) ─────────────────────────────
 ${fabricLinks}
@@ -1776,11 +1825,14 @@ ${fabricLinks}
 ! ── SERVER / HOST PORTS (Z1 — the tenant VLAN had no member ports, so VLAN 10,
 ! the anycast gateway and the NVE served nothing that could physically attach) ─
 interface Ethernet1/1-${hostPortMax}
-  description SERVER-ACCESS (tenant VLAN 10)
+  description SERVER-ACCESS (tenant VLAN 10${segs.length > 1 ? ' untagged, storage VLANs tagged' : ''})
   switchport
-  switchport mode access
+${segs.length > 1 ? `  switchport mode trunk
+  switchport trunk native vlan ${segs[0].vlan}
+  switchport trunk allowed vlan ${segs.map(g => g.vlan).join(',')}
+  spanning-tree port type edge trunk` : `  switchport mode access
   switchport access vlan 10
-  spanning-tree port type edge
+  spanning-tree port type edge`}
   spanning-tree bpduguard enable
   mtu 9216
   no shutdown
@@ -1848,7 +1900,7 @@ telemetry
     dst-grp 1
     snsr-grp 1 sample-interval 10000
     snsr-grp 2 sample-interval 30000
-${nxosStorageBlock(appTypes)}`
+`
 }
 
 // ── Storage networking blocks (G-A11) ────────────────────────────────────────
@@ -1871,64 +1923,6 @@ const STORAGE_TCP_PORTS = [3260, 4420, 8009] as const
 
 const storageAcl = (name: string) => `ip access-list ${name}
 ${STORAGE_TCP_PORTS.flatMap(p => [`  permit tcp any any eq ${p}`, `  permit tcp any eq ${p} any`]).join('\n')}`
-
-function nxosStorageBlock(appTypes: AppType[]): string {
-  if (!appTypes.includes('storage')) return ''
-  return `
-! ── STORAGE NETWORKING (NVMe-oF / iSCSI) ────────────────────────────────────
-! QoS for these VLANs is in the fabric QoS section: NVMe/RoCE uses the RoCE
-! no-drop class, iSCSI and NVMe/TCP a guaranteed-bandwidth class. FCoE is not
-! generated: on Nexus 9000 it is a separate design (feature-set fcoe-npv).
-!
-vlan 201
-  name STORAGE-ISCSI
-!
-interface Vlan201
-  description iSCSI-STORAGE-NETWORK
-  ip address <CHANGE-ME-iscsi-gw-ip>/24
-  no shutdown
-  mtu 9216
-!
-vlan 202
-  name STORAGE-NVMEOF
-!
-interface Vlan202
-  description NVMe-over-Fabrics-RoCEv2
-  ip address <CHANGE-ME-nvmeof-gw-ip>/24
-  no shutdown
-  mtu 9216
-!
-system jumbomtu 9216
-`
-}
-
-function aristaStorageBlock(appTypes: AppType[]): string {
-  if (!appTypes.includes('storage')) return ''
-  return `
-! ── STORAGE NETWORKING (NVMe-oF / iSCSI) ────────────────────────────────────
-! QoS for these VLANs is in the fabric QoS section: NVMe/RoCE uses the RoCE
-! no-drop class, iSCSI and NVMe/TCP a guaranteed-bandwidth class.
-!
-vlan 201
-  name STORAGE-ISCSI
-!
-interface Vlan201
-  description iSCSI-STORAGE-NETWORK
-  ip address <CHANGE-ME-iscsi-gw-ip>/24
-  mtu 9214
-  no shutdown
-!
-vlan 202
-  name STORAGE-NVMEOF
-!
-interface Vlan202
-  description NVMe-over-Fabrics-RoCEv2
-  ip address <CHANGE-ME-nvmeof-gw-ip>/24
-  mtu 9214
-  no shutdown
-!
-`
-}
 
 // ── NX-OS QoS blocks ──────────────────────────────────────────────────────────
 
@@ -2218,6 +2212,7 @@ EOF
 function aristaLeafConfig(dev: BOMDevice, idx: number, isGpu: boolean, allDevices: BOMDevice[] = [], protoFeatures: string[] = [], isMultisite = false, appTypes: AppType[] = []): string {
   const storage = appTypes.includes('storage')
   idx = roleIndex(dev, allDevices, idx)
+  const segs = overlaySegments(appTypes)
   const { pairId, isPrimary, peerHostname, domainId } = haPairInfo(dev, idx, allDevices)
   // EOS/AVD practice: an MLAG pair shares ONE ASN (Y4/A-M2) — with per-device
   // ASNs the shared anycast VTEP is advertised from two different AS numbers
@@ -2288,9 +2283,9 @@ ${fwSegs.map(g => `ip route vrf TENANT-A 0.0.0.0/0 ${g.fwIp}`).join('\n')}
   const leafSpinePeerBlock = leafSpinePeers || '  ! No spines in fabric — add: neighbor <spine-lo0> peer group SPINE-PEER'
   // Site-local MAC-VRF RT uses the fabric (spine) ASN so all leaves in the
   // site share it; the DCI RT is the cross-site stretched namespace (A7).
-  const dciL2RtLines = isMultisite ? `
-    route-target import evpn ${DCI_RT_ASN}:10010
-    route-target export evpn ${DCI_RT_ASN}:10010` : ''
+  const dciL2RtLines = (vni: number) => isMultisite ? `
+    route-target import evpn ${DCI_RT_ASN}:${vni}
+    route-target export evpn ${DCI_RT_ASN}:${vni}` : ''
   const dciL3RtLines = isMultisite ? `
     route-target import evpn ${DCI_RT_ASN}:50000
     route-target export evpn ${DCI_RT_ASN}:50000` : ''
@@ -2335,18 +2330,19 @@ interface Loopback1
 ${fabricLinks}
 !
 ! ── VLANs (tenant L2 domains — mapped to VNIs on Vxlan1) ────────────────────
-vlan 10
-  name SERVERS
-  ! EOS trunk-group semantics: once a trunk group is applied to the peer-link,
-  ! ONLY VLANs carrying that group traverse it. Without this VLAN 10 is filtered
-  ! off the MLAG peer-link, breaking orphan-port and failover bridging (Z1).
-  trunk group MLAG_PEER
+! No trunk group here: EOS prunes a VLAN that HAS a trunk group off every trunk
+! outside that group. Only the peering VLAN 4094 belongs in MLAG_PEER; tenant
+! VLANs cross the peer-link and the server trunks because they carry no group.
+${segs.map(g => `vlan ${g.vlan}
+  name ${g.name}`).join('\n')}
 !
 ! ── SERVER / HOST PORTS (Z1 — the tenant VLAN had no member ports) ───────────
 interface ${aristaIf(dev, `1-${hostPortMax}`)}
-  description SERVER-ACCESS (tenant VLAN 10)
-  switchport mode access
-  switchport access vlan 10
+  description SERVER-ACCESS (tenant VLAN 10${segs.length > 1 ? ' untagged, storage VLANs tagged' : ''})
+${segs.length > 1 ? `  switchport mode trunk
+  switchport trunk native vlan ${segs[0].vlan}
+  switchport trunk allowed vlan ${segs.map(g => g.vlan).join(',')}` : `  switchport mode access
+  switchport access vlan 10`}
   spanning-tree portfast
   spanning-tree bpduguard enable
   mtu 9214
@@ -2387,11 +2383,11 @@ ${leafSpinePeerBlock}
   address-family evpn
     neighbor SPINE-PEER activate
   !
-  vlan 10
-    rd ${routerId}:10010
-    route-target both 65000:10010${dciL2RtLines}
+${segs.map(g => `  vlan ${g.vlan}
+    rd ${routerId}:${g.l2vni}
+    route-target both ${g.rt}${dciL2RtLines(g.l2vni)}
     redistribute learned
-  !
+  !`).join('\n')}
   vrf TENANT-A
     rd ${routerId}:50000
     route-target import evpn 65000:50000
@@ -2404,17 +2400,18 @@ ip routing vrf TENANT-A
 !
 ip virtual-router mac-address 00:1c:73:00:00:99
 !
-interface Vlan10
-  description TENANT-A-ANYCAST-GW
+${segs.map(g => `interface Vlan${g.vlan}
+  description ${g.name} ANYCAST-GW
+  mtu 9214
   vrf TENANT-A
-  ip address virtual <CHANGE-ME-tenant-anycast-gw>/24
-!
+  ip address virtual ${g.gw}/24
+!`).join('\n')}
 ! ── VXLAN ────────────────────────────────────────────────────────────────────
 interface Vxlan1
   description VTEP
   vxlan source-interface Loopback1
   vxlan udp-port 4789
-  vxlan vlan 10 vni 10010
+${segs.map(g => `  vxlan vlan ${g.vlan} vni ${g.l2vni}`).join('\n')}
   vxlan vrf TENANT-A vni 50000
   vxlan learn-restrict any
 !
@@ -2451,8 +2448,7 @@ mlag configuration
 !
 ${qos}
 !
-${aristaTelemetryBlock()}
-${aristaStorageBlock(appTypes)}`
+${aristaTelemetryBlock()}`
 }
 
 function aristaTelemetryBlock(): string {
@@ -2666,6 +2662,7 @@ ${v6Block}${roceBlock}`.replace(/^!$/gm, '#')
 
 function juniperLeafConfig(dev: BOMDevice, idx: number, isMultisite = false, protoFeatures: string[] = [], needsRoce = false, appTypes: AppType[] = [], allDevices: BOMDevice[] = []): string {
   idx = roleIndex(dev, allDevices, idx)
+  const segs = overlaySegments(appTypes)
   const leafAsn = 65001 + idx
   const isoNet  = `49.0001.0102.5500.${String(idx + 1).padStart(4, '0')}.00`
   // Real spine peers from the fabric (spine lo0 10.255.1.(i+1), ASN 65000).
@@ -2721,8 +2718,7 @@ set protocols isis topologies ipv6-unicast
   // VNIs are leaked over the DCI (mirrors the NX-OS/Arista A7 behavior).
   const dciBlock = isMultisite ? `
 !
-# ── Multisite DCI: stretched RT ${DCI_RT_ASN}:<vni> on extended VNIs ────────
-set protocols evpn vni-options vni 10010 vrf-target target:${DCI_RT_ASN}:10010
+# ── Multisite DCI: L2VNIs carry ${DCI_RT_ASN}:<vni> (vni-options above) ──────
 # AN5: TENANT-A carries BOTH the site L3 RT and the stretched DCI RT. Junos
 # takes one vrf-target, so two RTs need import/export policies. This block
 # used to set a DCI RT on a routing-instance EVPN-L3 that did not exist, plus
@@ -2804,9 +2800,10 @@ set protocols bgp group SPINE-RR family inet unicast
 set protocols bgp group SPINE-RR bfd-liveness-detection minimum-interval 300 multiplier 3
 !
 # ── EVPN / VXLAN ─────────────────────────────────────────────────────────────
-set vlans V10 vlan-id 10
-set vlans V10 vxlan vni 10010
-set vlans V10 l3-interface irb.10
+${segs.map(g => `set vlans V${g.vlan} vlan-id ${g.vlan}
+set vlans V${g.vlan} description "${g.name}"
+set vlans V${g.vlan} vxlan vni ${g.l2vni}
+set vlans V${g.vlan} l3-interface irb.${g.vlan}`).join('\n')}
 #
 # ── SERVER / HOST PORTS + IRB ANYCAST GATEWAY (Z1 — Juniper was the only
 # vendor with no tenant gateway and no access ports; NX-OS got this in X1,
@@ -2815,8 +2812,9 @@ set vlans V10 l3-interface irb.10
 # comment). The block's last port is the ESI-LAG member below.
 ${jHostMax >= 2 ? `set interfaces interface-range SERVER-ACCESS member-range ${leafHostPort(dev, 1)} to ${leafHostPort(dev, jHostMax - 1)}
 set interfaces interface-range SERVER-ACCESS description "SERVER-ACCESS (tenant VLAN 10)"
-set interfaces interface-range SERVER-ACCESS unit 0 family ethernet-switching interface-mode access
-set interfaces interface-range SERVER-ACCESS unit 0 family ethernet-switching vlan members V10` : '# No single-homed server ports on this leaf'}
+${segs.length > 1 ? `set interfaces interface-range SERVER-ACCESS native-vlan-id ${segs[0].vlan}
+` : ''}set interfaces interface-range SERVER-ACCESS unit 0 family ethernet-switching interface-mode ${segs.length > 1 ? 'trunk' : 'access'}
+${segs.map(g => `set interfaces interface-range SERVER-ACCESS unit 0 family ethernet-switching vlan members V${g.vlan}`).join('\n')}` : '# No single-homed server ports on this leaf'}
 #
 # ── ESI-LAG: DUAL-HOMED SERVERS (J3-3) ──────────────────────────────────────
 # Junos EVPN multihomes a server with an ESI-LAG, NOT a peer-link — that is
@@ -2830,11 +2828,13 @@ set interfaces ae0 esi all-active
 set interfaces ae0 aggregated-ether-options lacp active
 set interfaces ae0 aggregated-ether-options lacp system-id 00:00:5e:00:53:${String(esiPair).padStart(2, '0')}
 set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
-set interfaces ae0 unit 0 family ethernet-switching vlan members V10
+${segs.length > 1 ? `set interfaces ae0 native-vlan-id ${segs[0].vlan}
+` : ''}${segs.map(g => `set interfaces ae0 unit 0 family ethernet-switching vlan members V${g.vlan}`).join('\n')}
 set chassis aggregated-devices ethernet device-count 8
-set interfaces irb unit 10 family inet address <CHANGE-ME-tenant-anycast-gw>/24 virtual-gateway-address <CHANGE-ME-tenant-anycast-vip>
+${segs.map(g => `set interfaces irb unit ${g.vlan} family inet mtu 9000
+set interfaces irb unit ${g.vlan} family inet address ${g.ownIp}/24 virtual-gateway-address ${g.gw}`).join('\n')}
 set routing-instances TENANT-A instance-type vrf
-set routing-instances TENANT-A interface irb.10
+${segs.map(g => `set routing-instances TENANT-A interface irb.${g.vlan}`).join('\n')}
 set routing-instances TENANT-A route-distinguisher ${lo0ip}:50000
 set routing-instances TENANT-A vrf-target target:65000:50000
 set routing-instances TENANT-A protocols evpn ip-prefix-routes advertise direct-nexthop
@@ -2849,6 +2849,7 @@ set policy-options policy-statement LOAD-BALANCE then load-balance per-packet
 set routing-options forwarding-table export LOAD-BALANCE
 set protocols evpn encapsulation vxlan
 set protocols evpn extended-vni-list all
+${segs.map(g => `set protocols evpn vni-options vni ${g.l2vni} vrf-target target:${isMultisite ? DCI_RT_ASN : 65000}:${g.l2vni}`).join('\n')}
 set protocols evpn default-gateway no-gateway-community
 set switch-options vtep-source-interface lo0.0
 set switch-options route-distinguisher ${lo0ip}:1
@@ -4489,8 +4490,15 @@ end
 
 // ── Dell EMC OS10 ────────────────────────────────────────────────────────────
 
-function dellOs10SwitchConfig(dev: BOMDevice, idx: number, isGpu = false, allDevices: BOMDevice[] = []): string {
+function dellOs10SwitchConfig(dev: BOMDevice, idx: number, isGpu = false, allDevices: BOMDevice[] = [], appTypes: AppType[] = [], useCase: UseCase | '' = ''): string {
   idx = roleIndex(dev, allDevices, idx)
+  const segs = overlaySegments(appTypes)
+  const t = TENANT_OVERLAY
+  const dci = useCase === 'multisite'
+  // With storage selected the server ports carry the storage VLANs tagged.
+  const hostVlans = segs.length > 1 ? `  switchport mode trunk
+  switchport access vlan ${segs[0].vlan}
+  switchport trunk allowed vlan ${segs.slice(1).map(g => g.vlan).join(',')}` : '  switchport access vlan 10'
   const isSpine = dev.subLayer === 'spine'
   // Z8 — real identity + real peers, the treatment X1/X3/X4 gave the other
   // vendors. Dell shipped `router bgp <CHANGE-ME-asn>` on BOTH roles (so even
@@ -4666,20 +4674,45 @@ ${isSpine ? '' : `! ── VXLAN (leaf only — the spine is not a VTEP) ──�
 nve
   source-interface loopback 1
 !
-virtual-network 1
-  vxlan-vni ${TENANT_OVERLAY.l2vni}
+${segs.map(g => `virtual-network ${g.vlan}
+  vxlan-vni ${g.l2vni}
 !
-! AN5: explicit route-target. Auto-EVI derives it from the local AS, and each
-! leaf pair has its own AS, so leaves in different pairs never imported each
-! other's routes.
+interface vlan${g.vlan}
+  description ${g.name}
+  virtual-network ${g.vlan}
+  no shutdown
+!`).join('\n')}
+!
+! ── TENANT VRF + ANYCAST GATEWAY (symmetric IRB: one L3VNI per VRF) ─────────
+ip vrf ${t.vrf}
+!
+ip virtual-router mac-address 00:01:01:01:01:01
+!
+${segs.map(g => `interface virtual-network ${g.vlan}
+  description ${g.name} ANYCAST-GW
+  ip vrf forwarding ${t.vrf}
+  ip address ${g.ownIp}/24
+  ip virtual-router address ${g.gw}
+  no shutdown
+!`).join('\n')}
+! AN5: explicit route-targets. Auto-EVI derives them from the local AS, and
+! each leaf pair has its own AS, so leaves in different pairs never imported
+! each other's routes. The router MAC is shared by the VLT pair, which also
+! shares one VTEP address.
 evpn
-  evi ${TENANT_OVERLAY.l2vni}
-    vni ${TENANT_OVERLAY.l2vni}
+  router-mac ${vlt!.lacpMac.replace(/^02:00:00:00/, '02:00:00:02')}
+${segs.map(g => `  evi ${g.l2vni}
+    vni ${g.l2vni}
     rd auto
-    route-target ${TENANT_OVERLAY.rtL2} both
-!
-interface vlan10
-  virtual-network 1
+    route-target ${g.rt} both${dci ? `
+    route-target ${DCI_RT_ASN}:${g.l2vni} both` : ''}`).join('\n')}
+  vrf ${t.vrf}
+    vni ${t.l3vni}
+    rd auto
+    route-target ${t.rtL3} both${dci ? `
+    route-target ${DCI_RT_ASN}:${t.l3vni} both` : ''}
+    advertise ipv4 connected${dellFwLinks.length ? `
+    advertise ipv4 static` : ''}
 !
 `}${vlt ? `! ── VLT DOMAIN (AP5 — HA pair with ${vlt.peerHostname}) ──────────────────────
 vlt-domain ${vlt.pairId}
@@ -4698,14 +4731,14 @@ interface vlan3999
 !
 ` : ''}${dellHostMax > 0 ? `! ── SERVER / HOST PORTS (the VNI had no member ports before Z8) ──────────────
 ${dellAccessMax > 0 ? `interface range ethernet 1/1/1-1/1/${dellAccessMax}
-  switchport access vlan 10
+${hostVlans}
   mtu 9216
   no shutdown
 !` : ''}${dellLagMember ? `
 ! Dual-homed server: one port-channel spanning both VLT peers (AP5).
 interface port-channel 1
   description DUAL-HOMED SERVER (VLT pair ${vlt!.pairId})
-  switchport access vlan 10
+${hostVlans}
   mtu 9216
   vlt-port-channel 1
   no shutdown
@@ -4716,8 +4749,6 @@ interface ${dellLagMember}
 !` : ''}` : ''}${dellFwLinks.length ? `
 ! ── FIREWALL HANDOFF (AN10: one transit VLAN per HA cluster; the inside
 !    address floats between the units, so the leaf routes on a VLAN SVI) ────
-ip vrf TENANT-A
-!
 ${fwHandoffSegments(dellFwLinks).map(g => `interface vlan${g.vlan}
   description FW-TRANSIT to ${g.fws.map(f => f.hostname).join(' / ')}
   ip vrf forwarding TENANT-A
@@ -4866,10 +4897,19 @@ interface 1/1/1-1/1/${qosPortMax(dev, allDevices)}
 `
 }
 
-function arubaFabricConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [], needsRoce = false, storage = false): string {
+function arubaFabricConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [], needsRoce = false, appTypes: AppType[] = [], useCase: UseCase | '' = ''): string {
   idx = roleIndex(dev, allDevices, idx)
+  const storage = appTypes.includes('storage')
+  const segs = overlaySegments(appTypes)
+  const t = TENANT_OVERLAY
+  const dci = useCase === 'multisite'
+  const hostVlans = segs.length > 1 ? `    vlan trunk native ${segs[0].vlan}
+    vlan trunk allowed ${segs.map(g => g.vlan).join(',')}` : '    vlan access 10'
   const isSpine = dev.subLayer === 'spine'
-  const asn = isSpine ? 65000 : 65000 + Math.floor(idx / 2) + 1
+  // One ASN per leaf, not per pair: the pair multihomes with an EVPN Ethernet
+  // segment, so each member must accept the other's type-1/type-4 routes, and
+  // eBGP loop prevention drops a route carrying the receiver's own ASN.
+  const asn = isSpine ? 65000 : evpnMhLeafAsn(idx)
   const lo0 = isSpine
     ? roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
     : roleIp('10.255.2.1', RoleSlot.LeafLoopback, idx)
@@ -4886,14 +4926,14 @@ function arubaFabricConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
   // Underlay: one IPv4 session per fabric /31 (AM6). Overlay: EVPN between
   // loopbacks — every leaf on a spine, every LINKED spine on a leaf (Z1/M-1).
   const underlay = links.map(l => {
-    const ras = isSpine ? 65000 + Math.floor(l.peerIdx / 2) + 1 : 65000
+    const ras = isSpine ? evpnMhLeafAsn(l.peerIdx) : 65000
     return `    neighbor ${l.peerIp} remote-as ${ras}
     neighbor ${l.peerIp} description UNDERLAY: ${l.peerHostname}
     neighbor ${l.peerIp} fall-over bfd`
   })
   const linkedSpines = new Set(links.map(l => l.peerHostname))
   const overlayPeers = isSpine
-    ? allDevices.filter(d => d.subLayer === 'leaf').map((d, i) => ({ ip: roleIp('10.255.2.1', RoleSlot.LeafLoopback, i), ras: 65000 + Math.floor(i / 2) + 1, name: d.hostname }))
+    ? allDevices.filter(d => d.subLayer === 'leaf').map((d, i) => ({ ip: roleIp('10.255.2.1', RoleSlot.LeafLoopback, i), ras: evpnMhLeafAsn(i), name: d.hostname }))
     : allDevices.filter(d => d.subLayer === 'spine').map((d, i) => ({ d, i }))
       .filter(x => linkedSpines.size === 0 || linkedSpines.has(x.d.hostname))
       .map(x => ({ ip: roleIp('10.255.1.1', RoleSlot.SpineLoopback, x.i), ras: 65000, name: x.d.hostname }))
@@ -4932,26 +4972,51 @@ interface loopback 0
 ${needsRoce ? arubaRoceBlock(dev, storage, allDevices) : ''}! ── FABRIC LINKS (topology-driven from BOM port-math) ───────────────────────
 ${fabricIfaces || '! No fabric peers in this design'}
 ${isSpine ? '' : `! ── TENANT / VXLAN (leaf only — the spine is not a VTEP) ────────────────────
-vlan 10
-    name SERVERS
+${segs.map(g => `vlan ${g.vlan}
+    name ${g.name}`).join('\n')}
 !
+! ── TENANT VRF + ANYCAST GATEWAY (symmetric IRB: one L3VNI per VRF) ─────────
+vrf ${t.vrf}
+    rd ${lo0}:${t.l3vni}
+    route-target export ${t.rtL3} evpn
+    route-target import ${t.rtL3} evpn${dci ? `
+    route-target export ${DCI_RT_ASN}:${t.l3vni} evpn
+    route-target import ${DCI_RT_ASN}:${t.l3vni} evpn` : ''}
+!
+! Router MAC for symmetric IRB: HPE requires a unique one on every VTEP.
+virtual-mac 02:00:00:03:${((idx + 1) >> 8 & 0xff).toString(16).padStart(2, '0')}:${((idx + 1) & 0xff).toString(16).padStart(2, '0')}
+!
+${segs.map(g => `interface vlan ${g.vlan}
+    description ${g.name} ANYCAST-GW
+    vrf attach ${t.vrf}
+    ip mtu 9198
+    ip address ${g.ownIp}/24
+    active-gateway ip mac 12:00:00:00:01:00
+    active-gateway ip ${g.gw}
+!`).join('\n')}
 interface vxlan 1
     source ip ${lo0}
     no shutdown
-    vni 10010
-        vlan 10
+${segs.map(g => `    vni ${g.l2vni}
+        vlan ${g.vlan}`).join('\n')}
+    vni ${t.l3vni}
+        routing
+        vrf ${t.vrf}
 !
 evpn
-    vlan 10
+${segs.map(g => `    vlan ${g.vlan}
         rd auto
-        route-target export 65000:10010
-        route-target import 65000:10010
+        route-target export ${g.rt}
+        route-target import ${g.rt}${dci ? `
+        route-target export ${DCI_RT_ASN}:${g.l2vni}
+        route-target import ${DCI_RT_ASN}:${g.l2vni}` : ''}
+        redistribute host-route`).join('\n')}
 !
 ${accessMax > 0 ? `interface 1/1/1-1/1/${accessMax}
     no shutdown
     description SERVER-ACCESS
     no routing
-    vlan access 10
+${hostVlans}
     mtu 9198
     spanning-tree bpdu-guard
     spanning-tree port-type admin-edge
@@ -4964,7 +5029,7 @@ interface lag 1
     no shutdown
     description DUAL-HOMED SERVER (ES pair ${esiPlan!.pairId})
     no routing
-    vlan access 10
+${hostVlans}
     lacp mode active
     evpn-ethernet-segment esi type-0 ${esiPlan!.esi}
 !
@@ -4975,8 +5040,6 @@ interface 1/1/${esiMember}
 !` : ''}${fwLinks.length ? `
 ! ── FIREWALL HANDOFF (AN10: one transit VLAN per HA cluster; the inside
 !    address floats between the units, so the leaf routes on a VLAN SVI) ────
-vrf TENANT-A
-!
 ${fwHandoffSegments(fwLinks).map(g => `vlan ${g.vlan}
     name FW-TRANSIT-${g.cluster + 1}
 interface vlan ${g.vlan}
@@ -5004,7 +5067,13 @@ ${ipv4Activate || '        ! No underlay peers'}
     exit-address-family
     address-family l2vpn evpn
 ${evpnActivate || '        ! No overlay peers'}
-    exit-address-family
+    exit-address-family${isSpine ? '' : `
+    vrf ${t.vrf}
+        address-family ipv4 unicast
+            redistribute connected${fwLinks.length ? `
+            redistribute static
+            network 0.0.0.0/0` : ''}
+        exit-address-family`}
 !
 `
 }
@@ -5152,7 +5221,7 @@ interface 1/1/${upStart + 1}
 // topology, `nv set qos roce` for a genuinely lossless GPU fabric (the old
 // output had PFC/ECN only as comments — §6.5 violation), and no empty EVPN
 // (a GPU fabric is standard pure eBGP L3; RFC 7938).
-function nvidiaSpectrumConfig(dev: BOMDevice, idx: number, isGpu = false, allDevices: BOMDevice[] = [], useCase: UseCase | '' = ''): string {
+function nvidiaSpectrumConfig(dev: BOMDevice, idx: number, isGpu = false, allDevices: BOMDevice[] = [], useCase: UseCase | '' = '', appTypes: AppType[] = []): string {
   idx = roleIndex(dev, allDevices, idx)
   // AN11: a GPU back-end fabric is correctly pure eBGP L3 (Y6, RFC 7938), but a
   // DC or multisite fabric needs the tenant overlay every other vendor runs —
@@ -5161,8 +5230,17 @@ function nvidiaSpectrumConfig(dev: BOMDevice, idx: number, isGpu = false, allDev
   const evpnFabric = useCase === 'dc' || useCase === 'multisite'
   const isMultisite = useCase === 'multisite'
   const t = TENANT_OVERLAY
+  const segs = overlaySegments(appTypes)
+  // With storage selected the server ports carry the storage VLANs tagged.
+  const hostVlans = (ifname: string) => segs.length > 1
+    ? `nv set interface ${ifname} bridge domain br_default untagged ${t.vlan}
+nv set interface ${ifname} bridge domain br_default vlan ${segs.map(g => g.vlan).join(',')}`
+    : `nv set interface ${ifname} bridge domain br_default access ${t.vlan}`
   const isSpine = dev.subLayer === 'spine'
-  const asn = isSpine ? 65000 : 65000 + Math.floor(idx / 2) + 1
+  // One ASN per leaf, not per pair: the pair shares no peer-link, so each member
+  // learns the other's hosts and Ethernet-segment routes only through the
+  // spines, and eBGP drops a route that carries the receiver's own ASN.
+  const asn = isSpine ? 65000 : evpnMhLeafAsn(idx)
   const lo0ip = isSpine
     ? roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
     : roleIp('10.255.2.1', RoleSlot.LeafLoopback, idx)
@@ -5179,10 +5257,11 @@ function nvidiaSpectrumConfig(dev: BOMDevice, idx: number, isGpu = false, allDev
   } else {
     peerPorts = Array.from({ length: uplinks }, (_, i) => fabricPort(dev, 'leaf', i).n)
   }
-  // Z3b — border-leaf firewall handoff. Cumulus is a pure eBGP L3 fabric
-  // (Y6, RFC 7938) with no tenant VRF, so the handoff lives in the default
-  // VRF as a routed /31 with a static default that BGP redistributes — the
-  // rest of the fabric had no north-south path at all before this.
+  // Z3b — border-leaf firewall handoff, in the VRF the servers are in: the
+  // tenant VRF on an EVPN fabric, the default VRF on the pure-L3 GPU fabric.
+  // It used to be the default VRF always, so on a DC design the tenant VRF
+  // never saw the perimeter default.
+  const nvFwVrf = evpnFabric ? t.vrf : 'default'
   const nvFwLinks = isSpine ? [] : fwHandoffPlan(dev, allDevices, 'border-leaf')
   // Host ports stop below the handoff ports so the two never collide — same
   // helper the other vendors use, so the two allocators can never drift.
@@ -5201,9 +5280,10 @@ function nvidiaSpectrumConfig(dev: BOMDevice, idx: number, isGpu = false, allDev
 ${nvFwLinks.map(x => `nv set interface ${x.name} bridge domain br_default access ${x.vlan}
 nv set interface ${x.name} description FW-HANDOFF: ${x.fw.hostname}`).join('\n')}
 ${fwHandoffSegments(nvFwLinks).map(g => `nv set bridge domain br_default vlan ${g.vlan}
-nv set interface vlan${g.vlan} ip address ${g.ip}/${FW_HANDOFF_PREFIX}
-nv set vrf default router static 0.0.0.0/0 via ${g.fwIp}`).join('\n')}
-nv set vrf default router bgp address-family ipv4-unicast redistribute static enable on
+${evpnFabric ? `nv set interface vlan${g.vlan} ip vrf ${t.vrf}
+` : ''}nv set interface vlan${g.vlan} ip address ${g.ip}/${FW_HANDOFF_PREFIX}
+nv set vrf ${nvFwVrf} router static 0.0.0.0/0 via ${g.fwIp}`).join('\n')}
+nv set vrf ${nvFwVrf} router bgp address-family ipv4-unicast redistribute static enable on
 #` : ''
   const neighborLines = peerPorts.map(p => `nv set vrf default router bgp neighbor swp${p} remote-as external
 nv set vrf default router bgp neighbor swp${p} type unnumbered
@@ -5213,7 +5293,7 @@ nv set vrf default router bgp neighbor swp${p} bfd enable on${evpnFabric ? `
 nv set vrf default router bgp neighbor swp${p} address-family l2vpn-evpn enable on` : ''}`).join('\n')
   // Explicit route-targets: FRR's auto RT is ASN:VNI and every leaf pair has its
   // own ASN (Z5), so auto RTs would mean no pair imports another's routes (AN5).
-  const rtL2 = [t.rtL2, ...(isMultisite ? [`${DCI_RT_ASN}:${t.l2vni}`] : [])]
+  const rtL2 = (g: OverlaySegment) => [g.rt, ...(isMultisite ? [`${DCI_RT_ASN}:${g.l2vni}`] : [])]
   const rtL3 = [t.rtL3, ...(isMultisite ? [`${DCI_RT_ASN}:${t.l3vni}`] : [])]
   const overlayBlock = !evpnFabric ? '' : isSpine ? `
 # ── EVPN (AN11) — the spine is not a VTEP; it carries the l2vpn-evpn address
@@ -5225,8 +5305,8 @@ nv set evpn enable on
 nv set evpn enable on
 nv set nve vxlan enable on
 nv set nve vxlan source address ${lo0ip}
-nv set bridge domain br_default vlan ${t.vlan} vni ${t.l2vni}
-${rtL2.map(rt => `nv set evpn vni ${t.l2vni} route-target both ${rt}`).join('\n')}
+${segs.map(g => `nv set bridge domain br_default vlan ${g.vlan} vni ${g.l2vni}
+${rtL2(g).map(rt => `nv set evpn vni ${g.l2vni} route-target both ${rt}`).join('\n')}`).join('\n')}
 nv set vrf ${t.vrf} evpn vni ${t.l3vni}
 nv set vrf ${t.vrf} evpn enable on
 ${rtL3.map(rt => `nv set vrf ${t.vrf} router bgp route-import from-evpn route-target ${rt}
@@ -5234,11 +5314,11 @@ nv set vrf ${t.vrf} router bgp route-export to-evpn route-target ${rt}`).join('\
 nv set vrf ${t.vrf} router bgp address-family ipv4-unicast route-export to-evpn enable on
 nv set vrf ${t.vrf} router bgp address-family ipv4-unicast redistribute connected enable on
 # Anycast gateway — the same VRR address and MAC on every leaf.
-nv set interface vlan${t.vlan} ip vrf ${t.vrf}
-nv set interface vlan${t.vlan} ip address <CHANGE-ME-tenant-svi-ip>/24
-nv set interface vlan${t.vlan} ip vrr address <CHANGE-ME-tenant-anycast-gw>/24
-nv set interface vlan${t.vlan} ip vrr mac-address 00:00:5e:00:01:01
-nv set interface vlan${t.vlan} ip vrr state up
+${segs.map(g => `nv set interface vlan${g.vlan} ip vrf ${t.vrf}
+nv set interface vlan${g.vlan} ip address ${g.ownIp}/24
+nv set interface vlan${g.vlan} ip vrr address ${g.gw}/24
+nv set interface vlan${g.vlan} ip vrr mac-address 00:00:5e:00:01:01
+nv set interface vlan${g.vlan} ip vrr state up`).join('\n')}
 `
 
   return `# ═══════════════════════════════════════════════════════════════
@@ -5281,14 +5361,14 @@ nv set interface swp1-${ports} link mtu 9216
 nv set interface swp1-${ports} link state up
 ${isSpine ? '' : evpnFabric ? `#
 # ── SERVER PORTS — access ports in the tenant VLAN (AN11) ────────────────────
-${nvAccessMax > 0 ? `nv set interface swp1-${nvAccessMax} bridge domain br_default access ${t.vlan}\n` : ''}${nvEsMember ? `#
+${nvAccessMax > 0 ? `${hostVlans(`swp1-${nvAccessMax}`)}\n` : ''}${nvEsMember ? `#
 # ── EVPN MULTIHOMING (AP5): dual-homed server bond. The segment MAC and
 #    local-id are the same on both members of the pair, so both advertise one
 #    Ethernet segment (NVIDIA's reserved 44:38:39:ff:xx:xx range). ──────────
 nv set evpn multihoming enable on
 nv set interface bond1 bond member swp${nvEsMember}
 nv set interface bond1 description DUAL-HOMED-SERVER-ES${nvEs!.pairId}
-nv set interface bond1 bridge domain br_default access ${t.vlan}
+${hostVlans('bond1')}
 nv set interface bond1 evpn multihoming segment local-id 1
 nv set interface bond1 evpn multihoming segment mac-address ${nvEsMac}
 ${peerPorts.map(p => `nv set interface swp${p} evpn multihoming uplink on`).join('\n')}
@@ -5382,6 +5462,7 @@ function extremeExosConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
     return extremeCampusConfig(dev, idx, allDevices, appTypes)
   }
   idx = roleIndex(dev, allDevices, idx)
+  const segs = overlaySegments(appTypes)
   const isSpine = dev.subLayer === 'spine'
   // Z8 — real identity + real peers. EXOS shipped `configure bgp AS-number
   // <CHANGE-ME-asn>` on both roles and `<CHANGE-ME-leaf-range>` /
@@ -5505,15 +5586,19 @@ configure virtual-network local-endpoint ipaddress ${mlag!.vtepVip} vr VR-Defaul
 # AN6: the tenant VLAN and its server ports. This leaf used to attach a VLAN
 # named Data that only access switches create, so the VNI had no member VLAN
 # and no host could attach to it.
-create vlan ${TENANT_OVERLAY.vlanName} tag ${TENANT_OVERLAY.vlan}
-${exosHostMax > 0 ? `configure vlan ${TENANT_OVERLAY.vlanName} add ports 1-${exosHostMax} untagged\n` : ''}#
+${segs.map(g => `create vlan ${g.name} tag ${g.vlan}`).join('\n')}
+${exosHostMax > 0 ? segs.map((g, i) => `configure vlan ${g.name} add ports 1-${exosHostMax} ${i ? 'tagged' : 'untagged'}\n`).join('') : ''}# NOT generated: the tenant default gateway and the L3VNI. The EXOS commands for
+# symmetric IRB could not be confirmed from Extreme's documentation, so servers
+# reach hosts in their own segment only. Add a gateway from Extreme's EVPN guide
+# for your release, or route between segments on the firewall.
+#
 # ── MLAG (AP5 — HA pair with ${mlag!.peerHostname}) ────────────────────────────
 enable sharing ${isc1} grouping ${isc1}-${isc2} algorithm address-based L3 lacp
 create vlan ISC tag 4094
 configure vlan ISC add ports ${isc1} tagged
 configure vlan ISC ipaddress ${mlag!.localIp} 255.255.255.254
 enable ipforwarding vlan ISC
-configure vlan ${TENANT_OVERLAY.vlanName} add ports ${isc1} tagged
+${segs.map(g => `configure vlan ${g.name} add ports ${isc1} tagged`).join('\n')}
 create mlag peer "${mlag!.peerHostname}"
 configure mlag peer "${mlag!.peerHostname}" ipaddress ${mlag!.peerIp} vr VR-Default
 configure mlag peer "${mlag!.peerHostname}" lacp-mac ${mlag!.lacpMac}
@@ -5521,15 +5606,15 @@ ${exosLagPort ? `# Dual-homed server: one LACP LAG spanning both MLAG peers.
 enable sharing ${exosLagPort} grouping ${exosLagPort} lacp
 enable mlag port ${exosLagPort} peer "${mlag!.peerHostname}" id 1
 ` : ''}#
-create virtual-network "VNI-${TENANT_OVERLAY.l2vni}" vxlan vni ${TENANT_OVERLAY.l2vni}
-configure virtual-network "VNI-${TENANT_OVERLAY.l2vni}" add vlan ${TENANT_OVERLAY.vlanName}
-# EVPN instance with an EXPLICIT route-target (AM8). EXOS auto-derives RTs from
+${segs.map(g => `create virtual-network "VNI-${g.l2vni}" vxlan vni ${g.l2vni}
+configure virtual-network "VNI-${g.l2vni}" add vlan ${g.name}`).join('\n')}
+# EVPN instances with EXPLICIT route-targets (AM8). EXOS auto-derives RTs from
 # the local AS (RFC 8365), and each leaf pair has its own AS, so auto RTs would
 # differ per pair and no leaf would import another pair's routes (the AN5 defect).
-create bgp evpn instance EVI-${TENANT_OVERLAY.l2vni}
-configure bgp evpn instance EVI-${TENANT_OVERLAY.l2vni} vxlan vni ${TENANT_OVERLAY.l2vni}
-configure bgp evpn instance EVI-${TENANT_OVERLAY.l2vni} route-target both add ${TENANT_OVERLAY.rtL2}${useCase === 'multisite' ? `
-configure bgp evpn instance EVI-${TENANT_OVERLAY.l2vni} route-target both add ${DCI_RT_ASN}:${TENANT_OVERLAY.l2vni}` : ''}`}
+${segs.map(g => `create bgp evpn instance EVI-${g.l2vni}
+configure bgp evpn instance EVI-${g.l2vni} vxlan vni ${g.l2vni}
+configure bgp evpn instance EVI-${g.l2vni} route-target both add ${g.rt}${useCase === 'multisite' ? `
+configure bgp evpn instance EVI-${g.l2vni} route-target both add ${DCI_RT_ASN}:${g.l2vni}` : ''}`).join('\n')}`}
 `
 }
 
@@ -5653,8 +5738,10 @@ enable stpd s0
 
 // ── Nokia SR Linux Config ───────────────────────────────────────────────────
 
-function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, protoFeatures: string[] = [], needsRoce = false, allDevices: BOMDevice[] = []): string {
+function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, protoFeatures: string[] = [], needsRoce = false, allDevices: BOMDevice[] = [], appTypes: AppType[] = []): string {
   idx = roleIndex(dev, allDevices, idx)
+  const segs = overlaySegments(appTypes)
+  const t = TENANT_OVERLAY
   const isSpine = dev.subLayer === 'spine'
   // Lossless QoS is NOT generated for SR Linux: PFC there needs a pfc-queue, a
   // buffer reservation per forwarding complex and a pfc-mapping-profile whose
@@ -5665,11 +5752,14 @@ function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, pr
     # ── Lossless RoCEv2 QoS is NOT generated for SR Linux ───────────────────
     # Configure PFC (priority 3, DSCP 26) and ECN from Nokia's QoS guide for
     # your release before carrying RoCE or NVMe/RoCE on this fabric.` : ''
-  const asn = isSpine ? 65000 : 65001 + idx
+  const asn = isSpine ? 65000 : evpnMhLeafAsn(idx)
   const lo0ip = isSpine
     ? roleIp('10.255.1.1', RoleSlot.SpineLoopback, idx)
     : roleIp('10.255.2.1', RoleSlot.LeafLoopback, idx)
-  const role = isSpine ? 'Spine (Route-Reflector)' : 'Leaf (ToR / VTEP)'
+  // System-id from the zero-padded loopback (10.255.2.1 → 0102.5500.2001); the
+  // unpadded digits gave a NET of the wrong length.
+  const isisSysId = lo0ip.split('.').map(o => o.padStart(3, '0')).join('').match(/.{4}/g)!.join('.')
+  const role = isSpine ? 'Spine' : 'Leaf (ToR / VTEP)'
   const ipv6 = protoFeatures.includes('IPv6 Dual-Stack')
   // IPv6 dual-stack underlay: a system0 v6 loopback + IS-IS ipv6-unicast AF.
   const sys0v6 = ipv6 ? `
@@ -5686,11 +5776,14 @@ function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, pr
   // local AS, and Z8 gave every leaf pair its own AS — so leaves in different
   // pairs never imported each other's MACs. Multisite uses the stretched
   // ${DCI_RT_ASN} namespace so every site imports the same target.
-  const macVrfRt = `target:${isMultisite ? DCI_RT_ASN : 65000}:${TENANT_OVERLAY.l2vni}`
-  const dciRt = `route-target {
-                        export-rt ${macVrfRt}
-                        import-rt ${macVrfRt}
-                    }`
+  const bgpVpn = (vni: number) => `bgp-vpn {
+                bgp-instance 1 {
+                    route-target {
+                        export-rt target:${isMultisite ? DCI_RT_ASN : 65000}:${vni}
+                        import-rt target:${isMultisite ? DCI_RT_ASN : 65000}:${vni}
+                    }
+                }
+            }`
 
   // Z8 — real eBGP peers derived from the BOM, the same treatment X1/X3/X4
   // gave Cisco/Arista/Juniper. The spine had NO neighbors at all (just an
@@ -5700,7 +5793,8 @@ function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, pr
   const nokiaLeafPeers = allDevices
     .filter(d => d.subLayer === 'leaf')
     .map((_d, i) => `                neighbor ${roleIp('10.255.2.1', RoleSlot.LeafLoopback, i)} {
-                    peer-as ${65000 + Math.floor(i / 2) + 1}
+                    peer-as ${evpnMhLeafAsn(i)}
+                    peer-group leaf-peers
                 }`)
     .join('\n')
   const nokiaLinkedSpines = new Set(closFabricLinks('leaf', dev, allDevices).map(l => l.peerHostname))
@@ -5710,6 +5804,7 @@ function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, pr
     .filter(x => nokiaLinkedSpines.size === 0 || nokiaLinkedSpines.has(x.d.hostname))
     .map(x => `                neighbor ${roleIp('10.255.1.1', RoleSlot.SpineLoopback, x.i)} {
                     peer-as 65000
+                    peer-group spine-peers
                 }`)
     .join('\n')
   // Topology-driven fabric interfaces (Z8): the generator used to hardcode
@@ -5739,14 +5834,28 @@ function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, pr
   const nokiaEsMember = nokiaHostMax >= 2 ? nokiaHostMax : 0
   const nokiaAccessMax = nokiaEsMember ? nokiaHostMax - 1 : nokiaHostMax
   const nokiaEsi = nokiaEs ? nokiaEs.esi.replace(/\./g, '').match(/../g)!.join(':') : ''
+  // One bridged subinterface per segment: untagged for the server VLAN, tagged
+  // for the storage VLANs when the design has them.
+  const nokiaHostSubifs = segs.length === 1 ? `        vlan-tagging false
+        subinterface 0 {
+            type bridged
+        }` : `        vlan-tagging true
+${segs.map((g, i) => `        subinterface ${i ? g.vlan : 0} {
+            type bridged
+            vlan {
+                encap {
+                    ${i ? `single-tagged {
+                        vlan-id ${g.vlan}
+                    }` : `untagged {
+                    }`}
+                }
+            }
+        }`).join('\n')}`
   const nokiaHostIfaces = nokiaHostMax > 0 ? `    # ── SERVER / HOST PORTS (tenant VLAN 10) ────────────────────────────────${nokiaAccessMax > 0 ? `
     interface ethernet-1/{1..${nokiaAccessMax}} {
         description "SERVER-ACCESS"
         admin-state enable
-        vlan-tagging false
-        subinterface 0 {
-            type bridged
-        }
+${nokiaHostSubifs}
     }` : ''}${nokiaEsMember ? `
     # Dual-homed server: LACP LAG in an EVPN Ethernet segment (AP5).
     interface ethernet-1/${nokiaEsMember} {
@@ -5759,10 +5868,7 @@ function nokiaSrLinuxConfig(dev: BOMDevice, idx: number, isMultisite = false, pr
     interface lag1 {
         description "DUAL-HOMED SERVER (ES pair ${nokiaEs!.pairId})"
         admin-state enable
-        vlan-tagging false
-        subinterface 0 {
-            type bridged
-        }
+${nokiaHostSubifs}
         lag {
             lag-type lacp
             lacp {
@@ -5786,22 +5892,125 @@ ${nokiaFwLinks.map(x => `    interface ${x.name} {
             type bridged
         }
     }`).join('\n')}
-    interface irb0 {
-${fwHandoffSegments(nokiaFwLinks).map(g => `        subinterface ${g.vlan} {
-            ipv4 {
-                address ${g.ip}/${FW_HANDOFF_PREFIX} { }
-            }
-        }`).join('\n')}
-    }
 ${fwHandoffSegments(nokiaFwLinks).map(g => `    network-instance FW-TRANSIT-${g.cluster + 1} {
         type mac-vrf
 ${g.ports.map(p => `        interface ethernet-1/${p}.0 { }`).join('\n')}
         interface irb0.${g.vlan} { }
+    }`).join('\n')}` : ''
+
+  // Overlay sessions run loopback to loopback over the IS-IS underlay and carry
+  // EVPN only.
+  const nokiaGroup = (name: string) => `                group ${name} {
+                    afi-safi evpn {
+                        admin-state enable
+                    }
+                    afi-safi ipv4-unicast {
+                        admin-state disable
+                    }
+                    multihop {
+                        admin-state enable
+                        maximum-hops 2
+                    }
+                    transport {
+                        local-address ${lo0ip}
+                    }
+                }`
+  const bgpNeighbors = isSpine
+    ? `${nokiaGroup('leaf-peers')}
+${nokiaLeafPeers || '                # No leaves in fabric'}`
+    : `${nokiaGroup('spine-peers')}
+${nokiaSpinePeers || '                # No spines in fabric'}`
+
+  const fwSegs = fwHandoffSegments(nokiaFwLinks)
+  const evpnBlock = isSpine ? '' : `
+    # ── VXLAN TUNNEL INTERFACES (one bridged VNI per segment, one routed L3VNI) ─
+    tunnel-interface vxlan1 {
+${segs.map(g => `        vxlan-interface ${g.vlan} {
+            type bridged
+            ingress {
+                vni ${g.l2vni}
+            }
+        }`).join('\n')}
+        vxlan-interface ${t.l3vni} {
+            type routed
+            ingress {
+                vni ${t.l3vni}
+            }
+        }
+    }
+
+    # ── ANYCAST GATEWAYS: the same address and MAC on every leaf. The MAC comes
+    #    from virtual-router-id, which must match fabric-wide. ────────────────
+    interface irb0 {
+        admin-state enable
+${segs.map(g => `        subinterface ${g.vlan} {
+            description "${g.name} ANYCAST-GW"
+            ipv4 {
+                address ${g.gw}/24 {
+                    anycast-gw true
+                }
+                arp {
+                    learn-unsolicited true
+                    host-route {
+                        populate dynamic {
+                        }
+                    }
+                    evpn {
+                        advertise dynamic {
+                        }
+                    }
+                }
+            }
+            anycast-gw {
+                virtual-router-id 1
+            }
+        }`).join('\n')}${fwSegs.map(g => `
+        subinterface ${g.vlan} {
+            description "FW-TRANSIT-${g.cluster + 1}"
+            ipv4 {
+                address ${g.ip}/${FW_HANDOFF_PREFIX} {
+                }
+            }
+        }`).join('')}
+    }
+
+${segs.map((g, i) => `    network-instance ${g.name} {
+        type mac-vrf
+        admin-state enable${nokiaAccessMax > 0 ? `
+        interface ethernet-1/{1..${nokiaAccessMax}}.${i ? g.vlan : 0} { }` : ''}${nokiaEsMember ? `
+        interface lag1.${i ? g.vlan : 0} { }` : ''}
+        interface irb0.${g.vlan} { }
+        vxlan-interface vxlan1.${g.vlan} { }
+        protocols {
+            bgp-evpn {
+                bgp-instance 1 {
+                    admin-state enable
+                    vxlan-interface vxlan1.${g.vlan}
+                    evi ${g.l2vni}
+                    ecmp 8
+                }
+            }
+            ${bgpVpn(g.l2vni)}
+        }
     }`).join('\n')}
 
-    network-instance TENANT-A {
+    # ── TENANT IP-VRF (symmetric IRB: type-5 routes over the L3VNI) ──────────
+    network-instance ${t.vrf} {
         type ip-vrf
-${fwHandoffSegments(nokiaFwLinks).map(g => `        interface irb0.${g.vlan} { }`).join('\n')}
+        admin-state enable
+${[...segs.map(g => g.vlan), ...fwSegs.map(g => g.vlan)].map(v => `        interface irb0.${v} { }`).join('\n')}
+        vxlan-interface vxlan1.${t.l3vni} { }
+        protocols {
+            bgp-evpn {
+                bgp-instance 1 {
+                    admin-state enable
+                    vxlan-interface vxlan1.${t.l3vni}
+                    evi ${t.l3vni}
+                    ecmp 8
+                }
+            }
+            ${bgpVpn(t.l3vni)}
+        }${fwSegs.length ? `
         static-routes {
             route 0.0.0.0/0 {
                 next-hop-group fw-perimeter
@@ -5809,67 +6018,11 @@ ${fwHandoffSegments(nokiaFwLinks).map(g => `        interface irb0.${g.vlan} { }
         }
         next-hop-groups {
             group fw-perimeter {
-${fwHandoffSegments(nokiaFwLinks).map((g, i) => `                nexthop ${i + 1} {
+${fwSegs.map((g, i) => `                nexthop ${i + 1} {
                     ip-address ${g.fwIp}
                 }`).join('\n')}
             }
-        }
-    }` : ''
-
-  const bgpNeighbors = isSpine
-    ? `            group leaf-peers {
-                family {
-                    evpn true
-                    ipv4-unicast true
-                }
-                multihop {
-                    admin-state enable
-                    maximum-hops 2
-                }
-                # eBGP spine is NOT a VTEP — preserve the originating next-hop
-                # or every overlay route is tunnelled to the spine and dropped.
-                route-advertisement {
-                    next-hop-self false
-                }
-            }
-${nokiaLeafPeers || '                # No leaves in fabric'}`
-    : `            group spine-rr {
-                peer-as 65000
-                family {
-                    evpn true
-                    ipv4-unicast true
-                }
-                multihop {
-                    admin-state enable
-                    maximum-hops 2
-                }
-            }
-${nokiaSpinePeers || '                # No spines in fabric'}`
-
-  const evpnBlock = isSpine ? '' : `
-    network-instance vxlan-default {
-        type mac-vrf
-${nokiaAccessMax > 0 ? `        interface ethernet-1/{1..${nokiaAccessMax}}.0 { }` : ''}${nokiaEsMember ? `
-        interface lag1.0 { }` : ''}
-        protocols {
-            bgp-evpn {
-                bgp-instance 1 {
-                    vxlan-interface vxlan1.1
-                    evi 1
-                }
-            }
-            bgp-vpn {
-                bgp-instance 1 {
-                    ${dciRt}
-                }
-            }
-        }
-        vxlan-interface vxlan1.1 {
-            type bridged
-            ingress {
-                vni ${TENANT_OVERLAY.l2vni}
-            }
-        }
+        }` : ''}
     }`
 
   return `# ═══════════════════════════════════════════════════════════════
@@ -6004,27 +6157,42 @@ ${nokiaFabricNiIfaces}
                 instance default {
                     admin-state enable
                     level-capability L2
-                    net [ 49.0001.0${lo0ip.replace(/\./g, '')}.00 ]
+                    net [ 49.0001.${isisSysId}.00 ]
+                    ipv4-unicast {
+                        admin-state enable
+                    }${isisV6}
                     interface system0.0 {
                         passive true
-                    }${isisV6}
+                    }${nokiaLinks.map(l => `
+                    interface ${fabricPort(dev, isSpine ? 'spine' : 'leaf', l.ifIndex).name}.0 {
+                        circuit-type point-to-point
+                    }`).join('')}
                 }
             }
             bgp {
                 autonomous-system ${asn}
                 router-id ${lo0ip}
+                # SR Linux rejects every eBGP route in and out unless a policy
+                # accepts it; this fabric's eBGP peers are all our own switches.
+                ebgp-default-policy {
+                    import-reject-all false
+                    export-reject-all false
+                }
                 failure-detection {
                     enable-bfd true
                     fast-failover true
                 }
                 afi-safi evpn {
-                    admin-state enable
+                    admin-state enable${isSpine ? `
+                    # A spine has no route-targets of its own, so it would drop
+                    # every EVPN route. inter-as-vpn keeps and re-advertises
+                    # them (Nokia Validated Design, 3-stage EVPN fabric).
+                    evpn {
+                        inter-as-vpn true
+                    }` : ''}
                 }
                 afi-safi ipv4-unicast {
                     admin-state enable
-                    multipath {
-                        max-paths-level-1 64
-                    }
                 }
 ${bgpNeighbors}
             }
@@ -8052,13 +8220,13 @@ export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '
   if (v === 'Juniper'   && (l === 'distribution' || l === 'access')) return juniperCampusConfig(dev, idx, allDevices, appTypes)
   if (v === 'Juniper'   && l === 'firewall')                         return juniperSrxConfig(dev, idx, useCase, allDevices)
   if (v === 'Juniper'   && l === 'wan-edge')                         return juniperWanConfig(dev, idx, allDevices)
-  if (v === 'Nokia'     && (l === 'spine' || l === 'leaf'))          return nokiaSrLinuxConfig(dev, idx, useCase === 'multisite', protoFeatures, needsRoce, allDevices)
+  if (v === 'Nokia'     && (l === 'spine' || l === 'leaf'))          return nokiaSrLinuxConfig(dev, idx, useCase === 'multisite', protoFeatures, needsRoce, allDevices, appTypes)
   if (v === 'Fortinet'  && l === 'firewall')                         return fortinetFirewallConfig(dev, idx, useCase, allDevices)
   if (v === 'Fortinet'  && (l === 'distribution' || l === 'access')) return fortinetCampusConfig(dev, idx, appTypes, allDevices)
-  if (v === 'Dell EMC'  && (l === 'spine' || l === 'leaf'))          return dellOs10SwitchConfig(dev, idx, needsRoce, allDevices)
-  if (v === 'HPE Aruba' && (l === 'spine' || l === 'leaf'))          return arubaFabricConfig(dev, idx, allDevices, needsRoce, storage)
+  if (v === 'Dell EMC'  && (l === 'spine' || l === 'leaf'))          return dellOs10SwitchConfig(dev, idx, needsRoce, allDevices, appTypes, useCase)
+  if (v === 'HPE Aruba' && (l === 'spine' || l === 'leaf'))          return arubaFabricConfig(dev, idx, allDevices, needsRoce, appTypes, useCase)
   if (v === 'HPE Aruba')                                             return arubaCampusConfig(dev, idx, allDevices, appTypes)
-  if (v === 'NVIDIA'    && (l === 'spine' || l === 'leaf'))          return nvidiaSpectrumConfig(dev, idx, needsRoce, allDevices, useCase)
+  if (v === 'NVIDIA'    && (l === 'spine' || l === 'leaf'))          return nvidiaSpectrumConfig(dev, idx, needsRoce, allDevices, useCase, appTypes)
   if (v === 'Extreme Networks')                                      return extremeExosConfig(dev, idx, allDevices, appTypes, useCase)
   return genericConfig(dev)
 }

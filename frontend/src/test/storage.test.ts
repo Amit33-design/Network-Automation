@@ -50,17 +50,17 @@ describe('G-A11 — Storage Networking (NVMe-oF / iSCSI)', () => {
     it('includes iSCSI VLAN 201', () => {
       expect(cfg).toContain('vlan 201')
       expect(cfg).toContain('name STORAGE-ISCSI')
-      expect(cfg).toContain('ip address <CHANGE-ME-iscsi-gw-ip>/24')
+      expect(cfg).toContain('ip address <CHANGE-ME-iscsi-anycast-gw>/24')
     })
 
     it('includes NVMe-oF VLAN 202', () => {
       expect(cfg).toContain('vlan 202')
       expect(cfg).toContain('name STORAGE-NVMEOF')
-      expect(cfg).toContain('ip address <CHANGE-ME-nvmeof-gw-ip>/24')
+      expect(cfg).toContain('ip address <CHANGE-ME-nvmeof-anycast-gw>/24')
     })
 
-    it('includes jumbo MTU 9216', () => {
-      expect(cfg).toContain('system jumbomtu 9216')
+    it('gives the storage SVIs a jumbo MTU', () => {
+      expect(cfg).toMatch(/interface Vlan202\n(?:  .*\n)*?  mtu 9216/)
     })
 
     it('includes iSCSI ACL for port 3260', () => {
