@@ -54,11 +54,16 @@ describe('failure impact', () => {
     expect(cut.some(h => layer.get(h) === 'oran-ru')).toBe(true)
   })
 
-  it('traffic never transits a firewall or a server', () => {
-    const { devices, graph } = design('gpu')
-    const end = new Set(devices.filter((d: BOMDevice) => ['gpu-compute', 'firewall'].includes(d.subLayer)).map(d => d.hostname))
-    for (const d of devices) for (const p of pathsFrom(d.hostname, graph, devices).values()) {
-      expect(p.slice(1, -1).some(h => end.has(h)), p.join(' → ')).toBe(false)
+  it('traffic never transits a firewall, an access switch or a server', () => {
+    // Two leaves whose only shared neighbour is the endpoint: no path between them.
+    const { devices } = design('dc')
+    const [l1, l2] = devices.filter(d => d.subLayer === 'leaf')
+    for (const sub of ['firewall', 'access', 'gpu-compute'] as const) {
+      const mid: BOMDevice = { ...l1, id: 'mid', hostname: 'MID', subLayer: sub }
+      const g = new Map([[l1.hostname, new Map([['MID', 1]])], [l2.hostname, new Map([['MID', 1]])], ['MID', new Map([[l1.hostname, 1], [l2.hostname, 1]])]])
+      const paths = pathsFrom(l1.hostname, g, [l1, l2, mid])
+      expect(paths.has('MID'), sub).toBe(true)
+      expect(paths.has(l2.hostname), sub).toBe(false)
     }
   })
 
