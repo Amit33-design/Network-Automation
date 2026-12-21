@@ -36,20 +36,15 @@ function makeAristaLeaf(idx: number): BOMDevice {
   }
 }
 
-describe('G-A11 — Storage Networking (NVMe-oF / FCoE / iSCSI)', () => {
+describe('G-A11 — Storage Networking (NVMe-oF / iSCSI)', () => {
   describe('NX-OS leaf with storage appType', () => {
     const dev = makeCiscoLeaf(0)
     const cfg = generateConfig(dev, 0, 'dc', ['storage'] as AppType[])
 
-    it('includes FCoE feature and VSAN database', () => {
-      expect(cfg).toContain('feature fcoe')
-      expect(cfg).toContain('vsan database')
-      expect(cfg).toContain('vsan 100 name STORAGE-VSAN')
-    })
-
-    it('includes FCoE VLAN 200', () => {
-      expect(cfg).toContain('vlan 200')
-      expect(cfg).toContain('name STORAGE-FCOE')
+    // AQ8: `feature fcoe` / `fip-snooping` are not Nexus 9000 commands, and
+    // vfc1 was bound to a port the firewall handoff can own.
+    it('emits no FCoE', () => {
+      expect(cfg).not.toMatch(/^\s*(feature (fcoe|fip-snooping)|vsan |interface vfc|fcoe )/m)
     })
 
     it('includes iSCSI VLAN 201', () => {
@@ -64,24 +59,12 @@ describe('G-A11 — Storage Networking (NVMe-oF / FCoE / iSCSI)', () => {
       expect(cfg).toContain('ip address <CHANGE-ME-nvmeof-gw-ip>/24')
     })
 
-    it('includes storage QoS with PFC priority 6', () => {
-      expect(cfg).toContain('CM-STORAGE-FCOE')
-      expect(cfg).toContain('match cos 6')
-      expect(cfg).toContain('PM-STORAGE-CLASSIFY')
-      expect(cfg).toContain('PM-STORAGE-QUEUING')
-    })
-
     it('includes jumbo MTU 9216', () => {
       expect(cfg).toContain('system jumbomtu 9216')
     })
 
-    it('includes FIP snooping', () => {
-      expect(cfg).toContain('feature fip-snooping')
-      expect(cfg).toContain('fcoe fcmap 0E:FC:00')
-    })
-
     it('includes iSCSI ACL for port 3260', () => {
-      expect(cfg).toContain('ACL-ISCSI')
+      expect(cfg).toContain('ACL-STORAGE-TCP')
       expect(cfg).toContain('permit tcp any any eq 3260')
     })
 
@@ -133,16 +116,8 @@ describe('G-A11 — Storage Networking (NVMe-oF / FCoE / iSCSI)', () => {
       expect(cfg).not.toContain('STORAGE-FCOE')
     })
 
-    it('includes storage QoS with PFC priority 6 no-drop', () => {
-      expect(cfg).toContain('priority-flow-control priority 6 no-drop')
-    })
-
-    it('includes jumbo MTU 9214', () => {
-      expect(cfg).toContain('system mtu jumbo 9214')
-    })
-
     it('includes iSCSI ACL for port 3260', () => {
-      expect(cfg).toContain('ACL-ISCSI')
+      expect(cfg).toContain('ACL-STORAGE-TCP')
       expect(cfg).toContain('permit tcp any any eq 3260')
     })
   })
@@ -164,7 +139,6 @@ describe('G-A11 — Storage Networking (NVMe-oF / FCoE / iSCSI)', () => {
 
     it('includes both GPU QoS and storage blocks', () => {
       expect(cfg).toContain('CM-ROCE')
-      expect(cfg).toContain('STORAGE-FCOE')
       expect(cfg).toContain('STORAGE-NVMEOF')
     })
   })

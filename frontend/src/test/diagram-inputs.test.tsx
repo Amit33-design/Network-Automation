@@ -88,7 +88,7 @@ describe('the diagrams change when the inputs do (AQ4)', () => {
   it('the storage class appears only when the storage app type is selected — never from a comment', () => {
     expect(lld('Cisco', 'dc').zone('z-leaf')).not.toMatch(/storage/)
     expect(lld('Dell EMC', 'dc').zone('z-leaf')).not.toMatch(/storage/)
-    expect(lld('Cisco', 'dc', ['storage']).zone('z-leaf')).toMatch(/storage lossless class/)
+    expect(lld('Cisco', 'dc', ['storage']).zone('z-leaf')).toMatch(/storage QoS/)
   })
 
   it('the voice VLAN is listed only when the voice app type is selected', () => {

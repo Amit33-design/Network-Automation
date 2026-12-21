@@ -157,9 +157,9 @@ describe('HLD reflects the selected inputs (AQ4)', () => {
     expect(leafFeatures({})).not.toContain('IPv6 dual-stack')
     expect(leafFeatures({ protoFeatures: ['IPv6 Dual-Stack'] })).toContain('IPv6 dual-stack')
   })
-  it('the storage lossless class appears only when the storage app type is selected', () => {
-    expect(leafFeatures({})).not.toContain('Storage lossless class')
-    expect(leafFeatures({ appTypes: ['storage'] })).toContain('Storage lossless class')
+  it('the storage QoS class appears only when the storage app type is selected', () => {
+    expect(leafFeatures({})).not.toContain('Storage QoS')
+    expect(leafFeatures({ appTypes: ['storage'] })).toContain('Storage QoS')
   })
   it('the component passes its input props into the configs it describes', () => {
     const devices = buildDeviceList({ useCase: 'dc', scale: 'medium', siteCode: 'AQ1', vendorPrefs: ['Cisco'], totalEndpoints: 512 })

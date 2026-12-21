@@ -6,7 +6,7 @@
  */
 
 import type { AppType, BOMDevice, UseCase } from '@/types'
-import { needsLosslessFabric } from '@/lib/configgen'
+import { needsLosslessFabric, physicalPortMap } from '@/lib/configgen'
 import { isCommentLine, stripComments } from '@/lib/config-text'
 import { deviceForConfig, extractFacts, extractFactsAnyDialect, factPlatform, type DeviceFacts, type FactName } from '@/lib/config-facts'
 
@@ -526,7 +526,37 @@ function checkEVPNConsistency(
  * requires PFC no-drop AND ECN on the lossless class on every spine and leaf,
  * and a PFC watchdog where the dialect has one.
  */
+/** The port range each dialect turns PFC on for. Junos and NVUE apply it fabric-wide. */
+const PFC_PORT_RANGE = [
+  /^interface Ethernet\S*?1-(\d+)\n\s+priority-flow-control mode on/m,       // NX-OS
+  /^interface Ethernet\S*?1-(\d+)\n\s+service-profile \S*LOSSLESS/m,         // EOS
+  /^interface range ethernet \S+-1\/1\/(\d+)\n\s+trust dscp/m,              // OS10
+  /^interface 1\/1\/1-1\/1\/(\d+)\n\s+flow-control priority 3/m,            // AOS-CX
+]
+
+/**
+ * Devices whose PFC port range stops short of a fabric link (AQ8). "PFC is
+ * configured" is not enough: one uplink without it drops RoCE, and that is
+ * exactly what every leaf with a dedicated uplink block used to generate.
+ */
+function fabricPortsWithoutPfc(live: Record<string, string>, devices: BOMDevice[], useCase: UseCase | ''): string[] {
+  const top = new Map<string, number>()
+  for (const l of physicalPortMap(devices, useCase)) {
+    if (l.kind !== 'fabric') continue
+    for (const end of [l.a, l.b]) {
+      const n = Number(end.iface.match(/(\d+)$/)?.[1] ?? 0)
+      if (n > (top.get(end.device) ?? 0)) top.set(end.device, n)
+    }
+  }
+  return Object.entries(live).filter(([host, cfg]) => {
+    const max = PFC_PORT_RANGE.map(re => cfg.match(re)?.[1]).find(Boolean)
+    const need = top.get(deviceForConfig(host, devices)?.hostname ?? host)
+    return max !== undefined && need !== undefined && Number(max) < need
+  }).map(([host]) => host)
+}
+
 function checkGPUQoS(
+  live: Record<string, string>,
   facts: FactMap,
   devices: BOMDevice[],
   useCase: UseCase | '',
@@ -536,10 +566,10 @@ function checkGPUQoS(
   if (!needsLosslessFabric(useCase, appTypes)) {
     return {
       id: 'V-09',
-      name: 'GPU QoS (PFC/ECN/DCQCN)',
+      name: 'Lossless QoS (PFC/ECN/DCQCN)',
       category: 'QoS',
       severity: 'info',
-      detail: 'Lossless QoS not required — not a GPU design and HPC / AI is not selected',
+      detail: 'Lossless QoS not required — not a GPU design, and neither HPC / AI nor Storage is selected',
     }
   }
 
@@ -549,6 +579,15 @@ function checkGPUQoS(
     const d = deviceForConfig(host, devices)
     return !d || d.subLayer === 'spine' || d.subLayer === 'leaf'
   })
+  if (!fabric.length) {
+    return {
+      id: 'V-09',
+      name: 'Lossless QoS (PFC/ECN/DCQCN)',
+      category: 'QoS',
+      severity: 'info',
+      detail: 'No spine-leaf fabric in this design to carry lossless traffic',
+    }
+  }
   const noPfc = fabric.filter(([, f]) => f.pfc.state !== 'present').map(([h]) => h)
   const noEcn = fabric.filter(([, f]) => f.ecnLossless.state !== 'present').map(([h]) => h)
   const noWatchdog = fabric.filter(([, f]) => f.pfcWatchdog.state === 'absent').map(([h]) => h)
@@ -557,20 +596,22 @@ function checkGPUQoS(
   const issues: string[] = []
   if (noPfc.length) issues.push(`PFC no-drop missing on ${noPfc.length} fabric device(s): ${noPfc.slice(0, 3).join(', ')}`)
   if (noEcn.length) issues.push(`ECN not marking the lossless (RoCE) class on ${noEcn.length} fabric device(s): ${noEcn.slice(0, 3).join(', ')}`)
+  const shortRange = fabricPortsWithoutPfc(live, devices, useCase)
+  if (shortRange.length) issues.push(`PFC does not cover every fabric uplink on ${shortRange.length} device(s): ${shortRange.slice(0, 3).join(', ')}`)
   if (issues.length) {
     return {
       id: 'V-09',
-      name: 'GPU QoS (PFC/ECN/DCQCN)',
+      name: 'Lossless QoS (PFC/ECN/DCQCN)',
       category: 'QoS',
       severity: 'fail',
       detail: issues.join('; '),
-      devices: [...new Set([...noPfc, ...noEcn])],
+      devices: [...new Set([...noPfc, ...noEcn, ...shortRange])],
     }
   }
   if (noWatchdog.length) {
     return {
       id: 'V-09',
-      name: 'GPU QoS (PFC/ECN/DCQCN)',
+      name: 'Lossless QoS (PFC/ECN/DCQCN)',
       category: 'QoS',
       severity: 'warn',
       detail: `Lossless QoS present, but no PFC watchdog on ${noWatchdog.length} device(s) — a host stuck sending pauses can freeze the fabric: ${noWatchdog.slice(0, 3).join(', ')}`,
@@ -579,7 +620,7 @@ function checkGPUQoS(
   }
   return {
     id: 'V-09',
-    name: 'GPU QoS (PFC/ECN/DCQCN)',
+    name: 'Lossless QoS (PFC/ECN/DCQCN)',
     category: 'QoS',
     severity: 'pass',
     detail: `PFC no-drop and ECN on the lossless class on all ${fabric.length} fabric device(s)` +
@@ -836,7 +877,7 @@ export function validateConfigs(input: ValidateInput): ValidationResult {
     checkManagementBlock(live, facts),
     checkNoHardcodedSecrets(live),
     checkUndefinedACLReferences(live),
-    checkGPUQoS(facts, devices, useCase, appTypes),
+    checkGPUQoS(live, facts, devices, useCase, appTypes),
     checkLoopbackPresence(live, facts),
     checkBFDEnabled(facts, useCase),
     checkJumboMtu(facts, useCase),

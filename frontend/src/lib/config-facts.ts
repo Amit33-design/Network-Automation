@@ -408,7 +408,9 @@ export const ROUTING_RULES: Record<FactPlatform, Record<RoutingFactName, Rule>> 
     evpn: /^\s*address-family l2vpn evpn\b/m,
     bfd: /^\s*(?:neighbor \S+ )?(?:fall-over )?bfd\b/m,
     jumboMtu: IOS_JUMBO,
-    pfc: NEVER, ecnLossless: NEVER, pfcWatchdog: NEVER,
+    pfc: /^\s*flow-control priority 3\b/m,
+    ecnLossless: /^\s*queue 3 action ecn\b/m,
+    pfcWatchdog: WATCHDOG_UNVERIFIED,
   },
   panos: {
     bgp: /^\s*set network virtual-router \S+ protocol bgp enable yes\b/m,
