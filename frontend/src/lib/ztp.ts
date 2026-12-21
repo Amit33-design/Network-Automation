@@ -16,13 +16,13 @@
  */
 
 import type { BOMDevice } from '@/types'
-import { isFtdModel, isViptelaOs } from '@/lib/configgen'
+import { junosMgmtIf, isFtdModel, isViptelaOs } from '@/lib/configgen'
 
 // ── ZTP mechanisms ─────────────────────────────────────────────────────────
 
 export type ZTPPlatform =
   | 'nxos' | 'ios-xe' | 'iosxr' | 'eos' | 'junos' | 'srl'
-  | 'cumulus' | 'dellos10' | 'fortios' | 'arubaoscx' | 'exos' | 'panos'
+  | 'cumulus' | 'dellos10' | 'fortios' | 'arubaoscx' | 'exos' | 'panos' | 'f5'
 
 export type ZTPMethod =
   | 'POAP'        // Cisco NX-OS
@@ -132,6 +132,13 @@ export const ZTP_VENDOR_PROFILES: Record<ZTPPlatform, ZTPVendorProfile> = {
     dhcpRedirect: 'dns-srv',
     notes: 'PAN-OS ZTP — firewall registers to the ZTP service, claimed by Panorama.',
   },
+  // No zero-touch mechanism: see provisioningPath. The entry exists because a
+  // platform is also asked for its rollback, Ansible and telemetry behaviour.
+  f5: {
+    vendor: 'F5', platform: 'f5', method: 'Manual',
+    dhcpVendorClass: '', bootProtocol: 'https', dhcpRedirect: 'dns-srv',
+    notes: 'F5OS has no zero-touch provisioning for the tenant: console, then tmsh.',
+  },
 }
 
 // ── Device identification ──────────────────────────────────────────────────
@@ -179,6 +186,7 @@ export function ztpPlatform(dev: BOMDevice): ZTPPlatform {
   if (v === 'HPE Aruba') return 'arubaoscx'
   if (v === 'Extreme Networks') return 'exos'
   if (v === 'Palo Alto') return 'panos'
+  if (v === 'F5') return 'f5'
   // Unknown vendor → assume a generic ZTP-capable NOS (option-67 bootfile).
   return 'ios-xe'
 }
@@ -186,7 +194,7 @@ export function ztpPlatform(dev: BOMDevice): ZTPPlatform {
 const ROLE_LABELS: Record<string, string> = {
   spine: 'Spine', leaf: 'Leaf / ToR', 'super-spine': 'Super-Spine',
   distribution: 'Distribution', access: 'Access', core: 'Core',
-  'wan-edge': 'WAN Edge', firewall: 'Firewall', wlc: 'Wireless Controller', ap: 'Access Point', 'sdwan-controller': 'SD-WAN Controller',
+  'wan-edge': 'WAN Edge', firewall: 'Firewall', 'perimeter-fw': 'Perimeter Firewall', 'internet-edge': 'Internet Edge', 'dmz-switch': 'Perimeter / DMZ Switch', 'load-balancer': 'Load Balancer', 'oob-switch': 'OOB Switch', wlc: 'Wireless Controller', ap: 'Access Point', 'sdwan-controller': 'SD-WAN Controller',
 }
 
 /** Normalise the BOM subLayer into a ZTP role + label. */
@@ -212,7 +220,8 @@ export function ztpBootFile(platform: ZTPPlatform, hostname: string): string {
     case 'fortios':
     case 'arubaoscx':
     case 'exos':
-    case 'panos':    return ''
+    case 'panos':
+    case 'f5':       return ''
   }
 }
 
@@ -232,7 +241,7 @@ export type BootKind = 'script' | 'per-device' | 'cloud'
 
 export function bootKind(platform: ZTPPlatform): BootKind {
   if (platform === 'srl') return 'per-device'
-  if (platform === 'fortios' || platform === 'arubaoscx' || platform === 'exos' || platform === 'panos') return 'cloud'
+  if (platform === 'fortios' || platform === 'arubaoscx' || platform === 'exos' || platform === 'panos' || platform === 'f5') return 'cloud'
   return 'script'
 }
 
@@ -372,9 +381,9 @@ set system host-name ${id.hostname}
 set system root-authentication encrypted-password "<CHANGE-ME-admin-password>"
 set system login user admin class super-user authentication encrypted-password "<CHANGE-ME-admin-password>"
 set system services ssh protocol-version v2
-set interfaces fxp0 unit 0 family inet address ${o.mgmtIp}/24
+set interfaces ${junosMgmtIf(id.model)} unit 0 family inet address ${o.mgmtIp}/24
 # The OOB default lives in the management instance, as in Day-N (Z5b/J3-4):
-# a default in inet.0 would steer unresolved data-plane traffic out fxp0.
+# a default in inet.0 would steer unresolved data-plane traffic out it.
 set system management-instance
 set routing-instances mgmt_junos routing-options static route 0.0.0.0/0 next-hop ${o.mgmtGw}
 set system ntp server ${o.ntp}
@@ -660,6 +669,12 @@ export function provisioningPath(dev: BOMDevice): ProvisioningPath {
   }
   if (l === 'wlc') {
     return { kind: 'external', method: 'Manual', note: 'Catalyst 9800 — number the two chassis and form the HA SSO pair from the console, then push the configuration to the active unit.' }
+  }
+  if (l === 'load-balancer') {
+    return { kind: 'external', method: 'Manual', note: 'F5 BIG-IP: set the F5OS management address from the console, deploy the TMOS tenant, then push the tmsh configuration to the active unit.' }
+  }
+  if (l === 'oob-switch') {
+    return { kind: 'external', method: 'Manual', note: 'Out-of-band switch: configured from the console first, because every other device reaches the ZTP server through it.' }
   }
   if (l === 'sdwan-controller') {
     return { kind: 'external', method: 'Manual', note: 'SD-WAN controller (vManage / vSmart / vBond) — deployed as a VM or cloud instance from the Cisco image and brought up with its own first-boot wizard, not ZTP.' }

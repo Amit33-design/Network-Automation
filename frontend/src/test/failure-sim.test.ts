@@ -15,10 +15,10 @@ function design(useCase: UseCase, scale: 'small' | 'large' = 'large', vendor = '
 }
 
 describe('failure impact', () => {
-  it('the graph carries every billed cable once', () => {
+  it('the graph carries every billed production cable once', () => {
     const { cabling, graph } = design('dc')
     const ends = [...graph.values()].flatMap(m => [...m.values()]).reduce((a, b) => a + b, 0)
-    expect(ends / 2).toBe(cabling.reduce((n: number, c: CableLink) => n + c.quantity, 0))
+    expect(ends / 2).toBe(cabling.filter(c => c.fromLayer !== 'oob-switch').reduce((n: number, c: CableLink) => n + c.quantity, 0))
   })
 
   it('losing one spine isolates nothing and costs every linked leaf an uplink', () => {

@@ -73,7 +73,8 @@ describe('vendor-native config generation', () => {
   it('Palo Alto firewall emits a security rulebase + NAT', () => {
     const cfg = fwConfig(['Palo Alto'])
     expect(cfg).toContain('set rulebase security rules')
-    expect(cfg).toContain('set rulebase nat rules')
+    // NAT sits on the perimeter pair when the design has two layers.
+    expect(cfg).toMatch(/set rulebase nat rules|the perimeter firewall translates/)
     expect(cfg).toContain('PAN-OS')
   })
 

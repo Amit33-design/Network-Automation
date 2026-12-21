@@ -30,8 +30,8 @@ describe('DC LLD is drawn from the design (AO1)', () => {
     const { devices, lld } = design(vendor)
     const byHost = new Map(devices.map(d => [d.hostname, d]))
     expect(lld.nodes.length).toBeGreaterThan(0)
-    for (const n of lld.nodes) expect(byHost.has(n.hostname), `${n.hostname} is not in the BOM`).toBe(true)
-    const tiers = new Set(lld.nodes.map(n => byHost.get(n.hostname)!.subLayer))
+    for (const n of lld.nodes) expect(byHost.has(n.hostname) || n.vendor === 'External', `${n.hostname} is not in the BOM`).toBe(true)
+    const tiers = new Set(lld.nodes.map(n => byHost.get(n.hostname)?.subLayer))
     expect(tiers.has('spine') && tiers.has('leaf')).toBe(true)
   })
 
@@ -81,10 +81,10 @@ describe('DC LLD is drawn from the design (AO1)', () => {
     const byHost = new Map(devices.map(d => [d.hostname, d]))
     const cfgOf = new Map(devices.map(d => [d.hostname, `${stripComments(configs[d.id] ?? '')}\n${configs[d.id] ?? ''}`]))
     for (const n of lld.nodes) {
-      expect(byHost.has(n.hostname), `${n.hostname} is not in the BOM`).toBe(true)
+      expect(byHost.has(n.hostname) || n.vendor === 'External', `${n.hostname} is not in the BOM`).toBe(true)
       for (const i of n.interfaces) if (/^10\./.test(i.ip)) expect(hasAddr(cfgOf.get(n.hostname)!, i.ip.split('/')[0]), `${n.hostname} ${i.ip}`).toBe(true)
     }
-    expect(lld.nodes.some(n => byHost.get(n.hostname)!.subLayer === 'gpu-compute')).toBe(true)
+    expect(lld.nodes.some(n => byHost.get(n.hostname)?.subLayer === 'gpu-compute')).toBe(true)
   })
 
   // AO3: the campus LLD drew a core pair and WAN routers the BOM lacks.
@@ -94,11 +94,11 @@ describe('DC LLD is drawn from the design (AO1)', () => {
     const cfgOf = new Map(devices.map(d => [d.hostname, `${stripComments(configs[d.id] ?? '')}\n${configs[d.id] ?? ''}`]))
     let checked = 0
     for (const n of lld.nodes) {
-      expect(byHost.has(n.hostname), `${n.hostname} is not in the BOM`).toBe(true)
+      expect(byHost.has(n.hostname) || n.vendor === 'External', `${n.hostname} is not in the BOM`).toBe(true)
       for (const i of n.interfaces) if (/^10\./.test(i.ip)) { checked++; expect(hasAddr(cfgOf.get(n.hostname)!, i.ip.split('/')[0]), `${n.hostname} ${i.ip}`).toBe(true) }
     }
     expect(checked).toBeGreaterThan(0)
-    const tiers = new Set(lld.nodes.map(n => byHost.get(n.hostname)!.subLayer))
+    const tiers = new Set(lld.nodes.map(n => byHost.get(n.hostname)?.subLayer))
     expect(tiers.has('distribution') && tiers.has('access')).toBe(true)
   })
 
@@ -140,11 +140,11 @@ describe('WAN / multisite / cloud / O-RAN LLDs are drawn from the design (AO4)',
     const cfgOf = new Map(devices.map(d => [d.hostname, `${stripComments(configs[d.id] ?? '')}\n${configs[d.id] ?? ''}`]))
     let checked = 0
     for (const n of lld.nodes) {
-      expect(byHost.has(n.hostname), `${n.hostname} is not in the BOM`).toBe(true)
+      expect(byHost.has(n.hostname) || n.vendor === 'External', `${n.hostname} is not in the BOM`).toBe(true)
       for (const i of n.interfaces) if (/^10\./.test(i.ip)) { checked++; expect(hasAddr(cfgOf.get(n.hostname)!, i.ip.split('/')[0]), `${n.hostname} ${i.name} ${i.ip}`).toBe(true) }
     }
     expect(checked).toBeGreaterThan(0)
-    const tiers = new Set(lld.nodes.map(n => byHost.get(n.hostname)!.subLayer))
+    const tiers = new Set(lld.nodes.map(n => byHost.get(n.hostname)?.subLayer))
     for (const t of MUST_SHOW[uc]) expect(tiers.has(t), `${uc} LLD has no ${t}`).toBe(true)
     expect(lld.links.length).toBeGreaterThan(0)
   })

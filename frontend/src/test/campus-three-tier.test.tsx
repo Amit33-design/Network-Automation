@@ -153,7 +153,7 @@ describe.each(VENDORS)('%s three-tier campus', vendor => {
       const sub = (h: string) => devices.find(d => d.hostname === h)?.subLayer
       for (const t of [hld, lld]) {
         const nodes = (t.nodes as Array<{ id: string; label?: string; hostname?: string }>).map(n => ({ id: n.id, hostname: n.hostname ?? n.label! }))
-        expect([...new Set(nodes.map(n => sub(n.hostname)))].sort()).toEqual([...want].sort())
+        expect([...new Set(nodes.map(n => sub(n.hostname)).filter(Boolean))].sort()).toEqual([...want].sort())
         const ids = new Map(nodes.map(n => [n.id, sub(n.hostname)]))
         const drawn = new Set((t.links as Array<{ from: string; to: string }>).map(l => [ids.get(l.from), ids.get(l.to)].sort().join()))
         for (const e of ['core,firewall', 'core,distribution', 'access,distribution', 'access,ap']) expect([...drawn], e).toContain(e)

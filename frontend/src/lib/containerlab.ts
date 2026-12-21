@@ -5,6 +5,7 @@
  * containerlab topology file that users can run with `clab deploy`.
  */
 
+import { ztpPlatform } from '@/lib/ztp'
 import type { BOMDevice, CableLink } from '@/types'
 import { expandCablePlan } from '@/lib/netbox-dcim'
 
@@ -29,11 +30,10 @@ const VENDOR_IMAGES: Record<string, ContainerImage> = {
 function resolveImage(dev: BOMDevice): ContainerImage {
   const features = dev.features ?? []
   if (dev.vendor === 'Cisco') {
-    if (features.includes('IOS-XR') || dev.model.startsWith('ASR') || dev.model.startsWith('NCS'))
-      return VENDOR_IMAGES['Cisco-iosxr']
-    if (features.includes('IOS-XE') || dev.model.startsWith('C9') || dev.model.startsWith('ISR'))
-      return VENDOR_IMAGES['Cisco-iosxe']
-    return VENDOR_IMAGES['Cisco-nxos']
+    // The one vendor/model map: a Catalyst was getting the Nexus image here.
+    if (features.includes('IOS-XR')) return VENDOR_IMAGES['Cisco-iosxr']
+    if (features.includes('IOS-XE')) return VENDOR_IMAGES['Cisco-iosxe']
+    return VENDOR_IMAGES[{ nxos: 'Cisco-nxos', iosxr: 'Cisco-iosxr' }[ztpPlatform(dev) as string] ?? 'Cisco-iosxe']
   }
   return VENDOR_IMAGES[dev.vendor] ?? { image: 'linux:latest', kind: 'linux' }
 }

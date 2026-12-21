@@ -23,12 +23,17 @@ import type { ValidationResult } from '@/lib/config-validator'
 
 /** Tiers touched during a push, in the order they must be changed. */
 const DEPLOY_ORDER = [
-  'firewall', 'wan-edge', 'core', 'spine', 'distribution', 'wlc', 'leaf', 'access',
+  'oob-switch', 'dmz-switch', 'internet-edge', 'perimeter-fw', 'firewall', 'load-balancer', 'wan-edge', 'core', 'spine', 'distribution', 'wlc', 'leaf', 'access',
   'oran-core', 'oran-cu', 'oran-midhaul', 'oran-fronthaul', 'oran-du', 'oran-ru',
 ]
 
 /** Why each tier goes where it does — a runbook should say, not just list. */
 const ORDER_RATIONALE: Record<string, string> = {
+  'oob-switch': 'First: every other device is managed through it.',
+  'dmz-switch': 'One at a time; it carries the firewall outside and DMZ segments, so confirm the trunk to its pair is up.',
+  'internet-edge': 'One at a time; confirm the other router holds the default route and the gateway address.',
+  'perimeter-fw': 'Verify HA state before and after; a failover mid-change loses sessions.',
+  'load-balancer': 'Standby unit first, then fail over and change the other.',
   firewall: 'Verify HA state before and after; a failover mid-change loses sessions.',
   'wan-edge': 'One at a time; confirm the peer holds the routes before touching the second.',
   core: 'One at a time; verify the IGP reconverges and the STP root is unchanged.',

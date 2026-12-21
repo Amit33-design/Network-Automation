@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
+import { dmzSwitchPorts, internetEdgePorts, oobPort, oobSwitchPorts, OOB_VLAN, PERIMETER_VLANS } from '@/lib/perimeter'
 import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, campusCoreLinks, handoffPeers, wlcLinks, accessApPorts, wirelessControl, WLAN_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
 import { LAYER_ADJACENCY } from '@/lib/bom'
 import { designFacts, codeOnlyConfigs, tierCaption, campusEndpointCaption, featuresOf, overlayLines } from '@/lib/design-caption'
@@ -95,6 +96,7 @@ const CONTENT_W = SVG_W - LEFT_W - RIGHT_PAD
 const TIER_STYLE: Record<string, { color: string; border: string; textColor: string }> = {
   internet:     { color: '#1A2535', border: '#94A3B8', textColor: '#E2E8F0' },
   dmz:          { color: '#3D1010', border: '#F87171', textColor: '#FCA5A5' },
+  firewall:     { color: '#3D1010', border: '#F87171', textColor: '#FCA5A5' },
   internal:     { color: '#0E2B5C', border: '#60A5FA', textColor: '#BAE6FD' },
   loadbalancer: { color: '#2A1A05', border: '#F59E0B', textColor: '#FCD34D' },
   server:       { color: '#0B3D1E', border: '#4ADE80', textColor: '#BBF7D0' },
@@ -228,7 +230,7 @@ function buildDCLLD(devices: BOMDevice[], sc: string, useCase = 'dc'): LLDTopo {
   const lfNodes = shownLeaves.map((d, i) => mkNode(`lf${i}`, d.hostname, d.model, 'leaf', d.vendor, lfXs[i], Y.leaf, LW, 140, {
     interfaces: ifaces(d, shownHosts),
     configLines: [...(pureL3 ? ['eBGP unnumbered · ECMP'] : []),
-      ...(border.some(b => b.id === d.id) ? ['Border leaf — firewall handoff'] : [])],
+      ...(fwDevs.length && border.some(b => b.id === d.id) ? ['Border leaf — firewall handoff'] : [])],
     services: pureL3 ? ['eBGP', 'ECMP'] : ['VXLAN', 'BGP EVPN', 'Anycast GW'],
   }))
   const nodeOf = new Map<string, LLDNode>()
@@ -255,7 +257,7 @@ function buildDCLLD(devices: BOMDevice[], sc: string, useCase = 'dc'): LLDTopo {
     // No perimeter band on a design that has no firewall.
     zones: zones.filter(z => z.id !== 'z-fw' || shownFws.length > 0), cabling: [],
     title: `DATA CENTER FABRIC LLD${sc ? ` · ${sc}` : ''}`,
-    subtitle: `${spineDevs.length} spine · ${leafDevs.length} leaf · ${fwDevs.length} firewall` +
+    subtitle: `${spineDevs.length} spine · ${leafDevs.length} leaf${fwDevs.length ? ` · ${fwDevs.length} firewall` : ''}` +
       more(shownSpines.length, spineDevs.length, 'spines') + more(shownLeaves.length, leafDevs.length, 'leaves') +
       ' · addresses from the generated configs',
     svgH: 760,
@@ -579,6 +581,72 @@ function buildRawLLD(devices: BOMDevice[], useCase: string, sc: string): LLDTopo
 }
 
 /** Zone id → the BOM tier whose configs caption it. */
+/**
+ * Adds the internet edge, perimeter firewall and DMZ above an LLD and the
+ * out-of-band switches below it (AQ16). Every use case shares it, so a tier
+ * cannot appear for one network type and be forgotten for another.
+ */
+function withPerimeter(base: LLDTopo, devices: BOMDevice[], useCase: string): LLDTopo {
+  const uc = useCase as UseCase
+  const of = (sub: string) => devices.filter(d => d.subLayer === sub)
+  const nodes: LLDNode[] = [], zones: LLDZone[] = [], links: LLDLink[] = []
+  const nodeOf = new Map(base.nodes.map(n => [n.hostname, n]))
+  let y = 0
+  const place = (devs: BOMDevice[], tierOf: (d: BOMDevice) => string, id: string, label: string, sublabel: string, h: number, colour: keyof typeof ROW_FILLS, lines: (d: BOMDevice) => string[] = () => []) => {
+    if (!devs.length) return
+    const W = 210, xs = xCenter(devs.length, devs.length > 2 ? 24 : 160, W)
+    devs.forEach((d, i) => {
+      const v = fabricInterfaceView(d, devices, uc)
+      const n = mkNode(`${d.subLayer}${i}`, d.hostname, d.model, tierOf(d), d.vendor, xs[i], y + 56, W, h - 72, {
+        interfaces: [...v.slice(0, 5).map(x => ({ name: x.name, ip: x.ip, vlan: x.peer ? `→ ${x.peer}` : undefined })), ...(v.length > 5 ? [{ name: `+${v.length - 5} more`, ip: '—' }] : [])],
+        configLines: lines(d),
+      })
+      nodes.push(n); nodeOf.set(d.hostname, n)
+    })
+    zones.push({ id, label, sublabel, yStart: y, yEnd: y + h, fill: ROW_FILLS[colour][0], stroke: ROW_FILLS[colour][1] })
+    y += h
+  }
+  const link = (a: string, b: string, ap: string, bp: string, protocol: string, opts = {}) => {
+    const x = nodeOf.get(a), z = nodeOf.get(b)
+    if (x && z) links.push(mkLink(x.id, z.id, ap, bp, '', protocol, opts))
+  }
+
+  const edge = of('internet-edge').slice(0, 2), pfw = of('perimeter-fw').slice(0, 2)
+  const sws = of('dmz-switch').slice(0, 2), lbs = of('load-balancer').slice(0, 2), fws = of('firewall').slice(0, 2)
+  const firewalled = ['dc', 'campus', 'multisite'].includes(useCase) && fws.length > 0
+  if (firewalled) {
+    const n = mkNode('ext-internet', 'INTERNET', 'Provider circuits (external)', 'internet', 'External', LEFT_W + (CONTENT_W - 210) / 2, 62, 210, 44, {})
+    nodes.push(n); nodeOf.set('INTERNET', n)
+    zones.push({ id: 'z-internet', label: 'INTERNET', sublabel: 'Outside this design', yStart: 0, yEnd: 118, fill: ROW_FILLS.amber[0], stroke: '#94A3B8' })
+    y = 118
+  }
+  place(edge, () => 'wan', 'z-internet-edge', 'INTERNET EDGE', 'eBGP to two providers · shared gateway address toward the firewalls', 170, 'amber')
+  place(pfw, () => 'dmz', 'z-perimeter-fw', 'PERIMETER FIREWALL', 'NAT and published services', 190, 'red')
+  place([...lbs.slice(0, 1), ...sws, ...lbs.slice(1)], d => (d.subLayer === 'dmz-switch' ? 'dmz' : 'loadbalancer'), 'z-dmz', lbs.length ? 'DMZ' : 'PERIMETER SWITCHES',
+    `VLAN ${PERIMETER_VLANS.outside.id} ${PERIMETER_VLANS.outside.name} · VLAN ${PERIMETER_VLANS.dmz.id} ${PERIMETER_VLANS.dmz.name}${pfw.length ? ` · VLAN ${PERIMETER_VLANS.transit.id} ${PERIMETER_VLANS.transit.name}` : ''}`, 200, 'amber')
+  // A design with no tier above keeps room for the title and nothing more.
+  const top = Math.min(...base.zones.map(z => z.yStart))
+  const lift = y - (y ? top : Math.max(0, top - 56))
+  y = base.svgH + lift
+  const oob = of('oob-switch').slice(0, 4)
+  place(oob, () => 'oob', 'z-oob', 'OUT-OF-BAND', `Management ports of ${devices.filter(d => oobPort(d)).length} devices, off the production network`, 150, 'teal',
+    d => [`${oobSwitchPorts(d, devices).length} device ports on VLAN ${OOB_VLAN.id} ${OOB_VLAN.name}`])
+
+  if (firewalled) for (const d of edge.length ? edge : fws) link('INTERNET', d.hostname, '—', edge.length ? internetEdgePorts(d)[0] : 'outside', edge.length ? 'eBGP' : 'ISP handoff')
+  for (const sw of sws) for (const p of dmzSwitchPorts(sw, devices, uc)) {
+    if (p.peer.subLayer === 'firewall') link(sw.hostname, p.peer.hostname, p.name, p.peerIf, `VLAN ${p.vlan.id}`)
+    else link(p.peer.hostname, sw.hostname, p.peerIf, p.name, `VLAN ${p.vlan.id}`)
+  }
+  return {
+    ...base,
+    nodes: [...nodes, ...base.nodes.map(n => ({ ...n, y: n.y + lift }))],
+    zones: [...zones, ...base.zones.map(z => ({ ...z, label: pfw.length && ZONE_TIER[z.id] === 'firewall' ? 'INTERNAL FIREWALL' : z.label, yStart: z.yStart + lift, yEnd: z.yEnd + lift }))].sort((a, b) => a.yStart - b.yStart),
+    links: [...links, ...base.links],
+    subtitle: [[edge.length && `${of('internet-edge').length} internet edge`, pfw.length && `${of('perimeter-fw').length} perimeter firewall`, lbs.length && `${of('load-balancer').length} load balancer`, sws.length && `${of('dmz-switch').length} perimeter switch`, oob.length && `${of('oob-switch').length} out-of-band switch`].filter(Boolean).join(' · '), base.subtitle].filter(Boolean).join(' · '),
+    svgH: y,
+  }
+}
+
 const ZONE_TIER: Record<string, string> = {
   'z-fw': 'firewall', 'z-firewall': 'firewall', 'z-spine': 'spine', 'z-leaf': 'leaf',
   'z-core': 'core', 'z-dist': 'distribution', 'z-access': 'access', 'z-wan-edge': 'wan-edge', 'z-oran-midhaul': 'oran-midhaul',
@@ -592,7 +660,7 @@ const ZONE_TIER: Record<string, string> = {
  * perimeter said "routed /31 handoff" after AN10 made it a transit VLAN /29.
  */
 export function buildLLDTopology(devices: BOMDevice[], useCase: string, sc: string, configs?: Record<string, string>): LLDTopo {
-  const topo = buildRawLLD(devices, useCase, sc)
+  const topo = withPerimeter(buildRawLLD(devices, useCase, sc), devices, useCase)
   const cfgs = codeOnlyConfigs(configs ?? generateAllConfigs(devices, useCase as UseCase))
   const facts = designFacts(devices, cfgs)
   const zones = topo.zones.map(z => {

@@ -339,14 +339,17 @@ const NIST_CSF_CONTROLS: ControlChecker[] = [
 //
 // These read the design first and fall back to the form only as corroboration.
 
+/** A management VRF keeps logins apart; it does not segment traffic. */
+const NOT_MGMT = '\\s+(?!"?(?:mgmt|management)|forwarding)'
+
 const RE_SEGMENTATION = new RegExp([
-  'vrf\\s+context',          // NX-OS
-  'vrf\\s+instance',         // Arista EOS
-  'vrf\\s+definition',       // IOS-XE
-  'routing-instances',       // Junos
-  'network-instance',        // Nokia SR Linux
-  'nv\\s+set\\s+vrf',         // NVIDIA NVUE
-  'ip\\s+vrf',               // Dell OS10 / legacy IOS
+  `vrf\\s+context${NOT_MGMT}`,          // NX-OS
+  `vrf\\s+instance${NOT_MGMT}`,         // Arista EOS
+  `vrf\\s+definition${NOT_MGMT}`,       // IOS-XE
+  `routing-instances${NOT_MGMT}`,       // Junos
+  `network-instance${NOT_MGMT}`,        // Nokia SR Linux
+  `nv\\s+set\\s+vrf${NOT_MGMT}`,         // NVIDIA NVUE
+  `ip\\s+vrf${NOT_MGMT}`,               // Dell OS10 / legacy IOS
   'virtual-router',          // Extreme EXOS
   'interface\\s+nve',        // VXLAN (NX-OS)
   'interface\\s+Vxlan',      // VXLAN (EOS)
@@ -358,7 +361,7 @@ const RE_ENCRYPTION = /macsec|crypto\s+ipsec|security\s+ipsec|set\s+security\s+i
 
 /** Firewalls actually present in the BOM, whatever the form says. */
 function firewallDevices(devices: BOMDevice[]): BOMDevice[] {
-  return devices.filter(d => d.subLayer === 'firewall' || d.role === 'firewall')
+  return devices.filter(d => d.subLayer === 'firewall' || d.role === 'firewall' || d.subLayer === 'perimeter-fw')
 }
 
 /** Access-layer ports exist, so 802.1X is applicable at all. */

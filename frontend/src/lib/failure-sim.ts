@@ -1,6 +1,6 @@
 import type { BOMDevice, CableLink, UseCase } from '@/types'
 import { expandCablePlan } from '@/lib/netbox-dcim'
-import { firewallClusters, haPairInfo, roleIndex } from '@/lib/configgen'
+import { clusterOf, haPairInfo, roleIndex } from '@/lib/configgen'
 import { codeOnlyConfigs, overlayLines } from '@/lib/design-caption'
 import { bfdTimers, bgpTimers } from '@/lib/routing-design'
 
@@ -11,14 +11,18 @@ import { bfdTimers, bgpTimers } from '@/lib/routing-design'
  */
 
 /** Tiers that end a path: traffic is never forwarded through them. */
-const ENDPOINT = new Set(['gpu-compute', 'firewall', 'access', 'ap', 'wlc'])
+const ENDPOINT = new Set(['gpu-compute', 'firewall', 'access', 'ap', 'wlc', 'perimeter-fw', 'load-balancer'])
 
 export type CableGraph = Map<string, Map<string, number>>
 
 export function cableGraph(devices: BOMDevice[], cabling: CableLink[], useCase: UseCase | ''): CableGraph {
   const g: CableGraph = new Map(devices.map(d => [d.hostname, new Map<string, number>()]))
   const add = (a: string, b: string) => { const m = g.get(a); if (m && a !== b) m.set(b, (m.get(b) ?? 0) + 1) }
-  for (const c of expandCablePlan(devices, cabling, useCase)) { add(c.a.device, c.b.device); add(c.b.device, c.a.device) }
+  // Out-of-band cables carry management only, never production traffic.
+  const oob = new Set(devices.filter(d => d.subLayer === 'oob-switch').map(d => d.hostname))
+  for (const c of expandCablePlan(devices, cabling, useCase)) {
+    if (oob.has(c.a.device) || oob.has(c.b.device)) continue
+    add(c.a.device, c.b.device); add(c.b.device, c.a.device) }
   return g
 }
 
@@ -82,9 +86,9 @@ export function failureImpact(failed: BOMDevice, devices: BOMDevice[], graph: Ca
   })
 
   let partner: string | undefined
-  if (failed.subLayer === 'firewall') {
-    partner = firewallClusters(devices).find(c => c.members.some(f => f.id === failed.id))?.members.find(f => f.id !== failed.id)?.hostname
-  } else if (failed.subLayer === 'core' || failed.subLayer === 'wlc') {
+  if (failed.subLayer === 'firewall' || failed.subLayer === 'perimeter-fw') {
+    partner = clusterOf(failed, devices)?.cluster.members.find(f => f.id !== failed.id)?.hostname
+  } else if (['core', 'wlc', 'internet-edge', 'dmz-switch', 'load-balancer'].includes(failed.subLayer)) {
     partner = devices.find(d => d.subLayer === failed.subLayer && d.id !== failed.id)?.hostname
   } else if (failed.subLayer === 'leaf' || failed.subLayer === 'distribution') {
     const pair = (d: BOMDevice) => haPairInfo(d, roleIndex(d, devices, 0)).pairId

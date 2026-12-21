@@ -17,7 +17,7 @@ const MOCK_STATE: AppState = {
   siteCode: 'IAD',
   scale: 'medium',
   redundancy: 'dual',
-  campusTopology: '',
+  campusTopology: '', perimeterDesign: '',
   campusWireless: '',
   linkDistances: { 'spine-leaf': 100, 'dist-access': 50, 'core-dist': 200, 'wan-edge': 5000 },
   devices: [

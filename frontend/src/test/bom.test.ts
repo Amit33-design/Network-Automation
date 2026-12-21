@@ -6,12 +6,12 @@ import type { BOMDevice } from '@/types'
 describe('buildDeviceList', () => {
   it('returns correct device count for dc/small', () => {
     const devices = buildDeviceList({ useCase: 'dc', scale: 'small', siteCode: 'TST' })
-    expect(devices.length).toBe(8) // 2 spine + 4 leaf + a perimeter firewall pair
+    expect(devices.length).toBe(13) // 2 internet edge + 2 perimeter switches + 1 out-of-band + 2 spine + 4 leaf + a perimeter firewall pair
   })
 
   it('returns correct device count for gpu/large', () => {
     const devices = buildDeviceList({ useCase: 'gpu', scale: 'large', siteCode: 'TST' })
-    expect(devices.length).toBe(24) // 8 spine + 16 leaf
+    expect(devices.length).toBe(25) // 8 spine + 16 leaf + 1 out-of-band switch
   })
 
   it('all devices have hostnames when siteCode given', () => {

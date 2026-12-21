@@ -35,7 +35,7 @@ import { ztpPlatform } from '@/lib/ztp'
  */
 export type Platform =
   | 'nxos' | 'iosxe' | 'iosxr' | 'eos' | 'junos' | 'sonic'
-  | 'cumulus' | 'srl' | 'dellos10' | 'fortios' | 'arubaoscx' | 'exos' | 'panos'
+  | 'cumulus' | 'srl' | 'dellos10' | 'fortios' | 'arubaoscx' | 'exos' | 'panos' | 'f5'
 
 export interface RollbackStrategy {
   /** Checkpoint/backup command to run *before* deploy (uses `{ts}` token). */
@@ -117,6 +117,11 @@ export const ROLLBACK_STRATEGIES: Record<Platform, RollbackStrategy> = {
     exec: 'load config from pre-deploy-{ts}.xml\ncommit',
     note: 'PAN-OS: `revert config` discards uncommitted changes; this restores a saved snapshot',
   },
+  f5: {
+    pre: 'tmsh save sys ucs pre-deploy-{ts}',
+    exec: 'tmsh load sys ucs pre-deploy-{ts}.ucs no-license',
+    note: 'Restore on the standby unit, check it, then fail over; loading a UCS restarts the traffic process',
+  },
 }
 
 /**
@@ -128,7 +133,7 @@ export const ROLLBACK_STRATEGIES: Record<Platform, RollbackStrategy> = {
 const ZTP_TO_ROLLBACK: Record<string, Platform> = {
   nxos: 'nxos', 'ios-xe': 'iosxe', iosxr: 'iosxr', eos: 'eos', junos: 'junos',
   srl: 'srl', cumulus: 'cumulus', dellos10: 'dellos10', fortios: 'fortios',
-  arubaoscx: 'arubaoscx', exos: 'exos', panos: 'panos',
+  arubaoscx: 'arubaoscx', exos: 'exos', panos: 'panos', f5: 'f5',
 }
 
 /**

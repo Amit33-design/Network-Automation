@@ -44,6 +44,7 @@ UNCOVERED_PLATFORM_LABEL: dict[str, str] = {
     "arubaoscx": "Aruba AOS-CX",
     "panos": "PAN-OS",
     "iosxr": "Cisco IOS-XR",
+    "f5": "F5 BIG-IP",
     "sonic": "SONiC",
 }
 
@@ -61,6 +62,7 @@ VENDOR_NOS: dict[str, str] = {
     "HPE Aruba": "arubaoscx",
     "Extreme Networks": "exos",
     "Palo Alto": "panos",
+    "F5": "f5",
 }
 
 #: The correlation engines (``troubleshoot_engine``, ``monitor_engine``) carry

@@ -43,6 +43,7 @@ export const UNCOVERED_PLATFORM_LABEL: Record<string, string> = {
   arubaoscx: 'Aruba AOS-CX',
   panos: 'PAN-OS',
   iosxr: 'Cisco IOS-XR',
+  f5: 'F5 BIG-IP',
 }
 
 /**

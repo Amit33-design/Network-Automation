@@ -256,13 +256,13 @@ export function Step2Design() {
   const { useCase, scale, siteCode, linkDistances, devices, setDevices,
           totalEndpoints, bandwidthPerServer, oversubscription,
           underlayProtocol, compliance, vendorPrefs, overlayProtocols,
-          trafficPattern, firewallModel, campusTopology, campusWireless, numSites, budgetTier, appTypes, protoFeatures,
+          trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, numSites, budgetTier, appTypes, protoFeatures,
           nextStep, prevStep } = useAppStore()
   const [activeTab, setActiveTab] = useState<Tab>('devices')
 
   const { summary, grandTotal, devices: generatedDevices } = useMemo(
-    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, campusWireless, overlayProtocols, numSites, budgetTier }),
-    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, campusWireless, overlayProtocols, numSites, budgetTier]
+    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier }),
+    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier]
   )
 
   useEffect(() => { setDevices(generatedDevices) }, [generatedDevices, setDevices])

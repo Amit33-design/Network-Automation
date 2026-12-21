@@ -142,7 +142,7 @@ function expand(
  */
 export function buildTelemetryTargets(devices: BOMDevice[]): TelemetryTarget[] {
   return expand(devices, dev => {
-    if (dev.subLayer === 'firewall') return null
+    if (['firewall', 'perimeter-fw', 'load-balancer'].includes(dev.subLayer)) return null
     const os = deviceOS(dev)
     // Excluded rather than mislabelled: a target the collector cannot speak
     // to is worse than an absent one, because it looks monitored (AG6).
