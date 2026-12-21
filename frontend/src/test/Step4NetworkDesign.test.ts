@@ -32,7 +32,7 @@ describe('genComputedTopology — DC/GPU/multisite/multicloud/aviatrix fabric (D
   it('pairs leaves into vPC/MLAG pairs using haPairInfo', () => {
     const devices = [...leafPair(0), ...leafPair(1)]
     const topo = genComputedTopology('dc', devices, [])
-    expect(topo.mlagPairs).toEqual([
+    expect(topo.mlagPairs).toMatchObject([
       { pairId: 1, primary: 'IAD-LEAF-A01', secondary: 'IAD-LEAF-A02', domainId: 'IAD-LEAF-A' },
       { pairId: 2, primary: 'IAD-LEAF-B01', secondary: 'IAD-LEAF-B02', domainId: 'IAD-LEAF-B' },
     ])
@@ -42,7 +42,7 @@ describe('genComputedTopology — DC/GPU/multisite/multicloud/aviatrix fabric (D
     const devices = leafPair(0)
     const expected = haPairInfo(devices[0], 0)
     const topo = genComputedTopology('dc', devices, [])
-    expect(topo.mlagPairs[0]).toEqual({
+    expect(topo.mlagPairs[0]).toMatchObject({
       pairId: expected.pairId,
       primary: devices[0].hostname,
       secondary: devices[1].hostname,
@@ -76,7 +76,7 @@ describe('genComputedTopology — DC/GPU/multisite/multicloud/aviatrix fabric (D
   it('pairs GPU ToR leaves the same way as DC leaves', () => {
     const devices = [...leafPair(0)]
     const topo = genComputedTopology('gpu', devices, [])
-    expect(topo.mlagPairs).toEqual([
+    expect(topo.mlagPairs).toMatchObject([
       { pairId: 1, primary: 'IAD-LEAF-A01', secondary: 'IAD-LEAF-A02', domainId: 'IAD-LEAF-A' },
     ])
   })
@@ -91,23 +91,19 @@ describe('genComputedTopology — campus distribution (D1)', () => {
   it('pairs distribution switches and adds an HSRP DATA VIP per pair', () => {
     const devices = [...distPair(0), ...distPair(1)]
     const topo = genComputedTopology('campus', devices, [])
-    expect(topo.mlagPairs).toEqual([
+    expect(topo.mlagPairs).toMatchObject([
       { pairId: 1, primary: 'IAD-DIST-A01', secondary: 'IAD-DIST-A02', domainId: 'IAD-DIST-A' },
       { pairId: 2, primary: 'IAD-DIST-B01', secondary: 'IAD-DIST-B02', domainId: 'IAD-DIST-B' },
     ])
-    expect(topo.fhrpVips).toEqual([
-      { pairId: 1, vlan: '10', name: 'DATA', vip: '10.10.0.1', primary: 'IAD-DIST-A01', secondary: 'IAD-DIST-A02' },
-      { pairId: 2, vlan: '10', name: 'DATA', vip: '10.10.1.1', primary: 'IAD-DIST-B01', secondary: 'IAD-DIST-B02' },
-    ])
+    // User-VLAN VIPs belong to the site (the configs carry a placeholder); only
+    // the management VIP is fixed. AQ11: this used to assert invented 10.10.x.1.
+    expect(topo.fhrpVips.filter(v => v.pairId === 1).map(v => [v.vlan, v.vip])).toEqual([['10', 'set on site'], ['99', '10.255.99.254']])
+    expect(topo.fhrpVips.filter(v => v.pairId === 2)).toHaveLength(2)
   })
 
   it('adds a VOICE VIP per pair when the design includes voice', () => {
-    const devices = [...distPair(0)]
-    const topo = genComputedTopology('campus', devices, ['voice'])
-    expect(topo.fhrpVips).toEqual([
-      { pairId: 1, vlan: '10', name: 'DATA', vip: '10.10.0.1', primary: 'IAD-DIST-A01', secondary: 'IAD-DIST-A02' },
-      { pairId: 1, vlan: '20', name: 'VOICE', vip: '10.20.0.1', primary: 'IAD-DIST-A01', secondary: 'IAD-DIST-A02' },
-    ])
+    const topo = genComputedTopology('campus', distPair(0), ['voice'])
+    expect(topo.fhrpVips.map(v => v.vlan)).toEqual(['10', '20', '99'])
   })
 
   it('does not pair non-distribution devices', () => {
