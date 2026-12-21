@@ -37,6 +37,7 @@ export type ZTPMethod =
   // `provisioningPath`). They are still in the plan, with the reason.
   | 'FMC-LTP'        // Cisco Firepower: low-touch provisioning via CDO/FMC
   | 'Viptela-ZTP'    // Cisco vEdge: ZTP server → vBond redirect
+  | 'Controller'     // Access points: configured by their controller or cloud
   | 'Terraform'      // Cloud gateways: API-provisioned, nothing boots
   | 'PXE'            // x86 servers (O-RAN CU/DU/UPF): bare-metal install
   | 'O-RAN-Callhome' // O-RU M-plane start-up (O-RAN WG4)
@@ -163,6 +164,8 @@ export function ztpPlatform(dev: BOMDevice): ZTPPlatform {
   const v = dev.vendor
   const m = dev.model ?? ''
   if (v === 'Cisco') {
+    // The Catalyst 9500-32C matches the Nexus pattern below by its number.
+    if (/catalyst/i.test(m)) return 'ios-xe'
     if (RE_IOSXR.test(m)) return 'iosxr'
     if (RE_NXOS.test(m)) return 'nxos'
     return 'ios-xe'           // Catalyst / ISR / FTD-as-IOS-XE etc.
@@ -183,7 +186,7 @@ export function ztpPlatform(dev: BOMDevice): ZTPPlatform {
 const ROLE_LABELS: Record<string, string> = {
   spine: 'Spine', leaf: 'Leaf / ToR', 'super-spine': 'Super-Spine',
   distribution: 'Distribution', access: 'Access', core: 'Core',
-  'wan-edge': 'WAN Edge', firewall: 'Firewall', 'sdwan-controller': 'SD-WAN Controller',
+  'wan-edge': 'WAN Edge', firewall: 'Firewall', wlc: 'Wireless Controller', ap: 'Access Point', 'sdwan-controller': 'SD-WAN Controller',
 }
 
 /** Normalise the BOM subLayer into a ZTP role + label. */
@@ -651,6 +654,12 @@ export function provisioningPath(dev: BOMDevice): ProvisioningPath {
   const l = dev.subLayer
   if (l === 'cloud-gw' || l === 'cloud-transit') {
     return { kind: 'external', method: 'Terraform', note: 'Cloud gateway — created through the provider API by the Cloud Terraform export. Nothing boots from DHCP, so there is no Day-0.' }
+  }
+  if (l === 'ap') {
+    return { kind: 'external', method: 'Controller', note: 'Access point — boots by DHCP on the AP VLAN, then takes its configuration from the wireless controller or the vendor cloud. It has no configuration of its own to push.' }
+  }
+  if (l === 'wlc') {
+    return { kind: 'external', method: 'Manual', note: 'Catalyst 9800 — number the two chassis and form the HA SSO pair from the console, then push the configuration to the active unit.' }
   }
   if (l === 'sdwan-controller') {
     return { kind: 'external', method: 'Manual', note: 'SD-WAN controller (vManage / vSmart / vBond) — deployed as a VM or cloud instance from the Cisco image and brought up with its own first-boot wizard, not ZTP.' }

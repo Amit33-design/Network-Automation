@@ -3,7 +3,7 @@ import { useAppStore } from '@/store/useAppStore'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { cn } from '@/lib/utils'
-import type { AppType, Compliance, BandwidthPerServer, UnderlayProtocol, TrafficPattern, RedundancyModel, VpnType, DcTopology } from '@/types'
+import type { AppType, Compliance, BandwidthPerServer, UnderlayProtocol, TrafficPattern, RedundancyModel, VpnType, DcTopology, CampusTopology, CampusWireless } from '@/types'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -12,6 +12,17 @@ const REDUNDANCY_OPTIONS: Array<{ id: RedundancyModel; label: string; desc: stri
   { id: 'basic', label: 'Basic', desc: 'Single uplinks' },
   { id: 'ha',    label: 'HA',    desc: 'Dual uplinks, MLAG' },
   { id: 'full',  label: 'Full',  desc: 'Dual everything' },
+]
+
+const CAMPUS_TOPOLOGIES: Array<{ id: CampusTopology; label: string; desc: string }> = [
+  { id: '',            label: 'Automatic',      desc: 'Core pair from 200 endpoints, or with several distribution pairs' },
+  { id: 'three-tier',  label: 'Three-tier',     desc: 'Core, distribution and access' },
+  { id: 'collapsed',   label: 'Collapsed core', desc: 'Distribution pair also acts as the core' },
+]
+
+const CAMPUS_WIRELESS: Array<{ id: CampusWireless; label: string; desc: string }> = [
+  { id: '',     label: 'Wi-Fi 7',    desc: 'Access points, with a controller pair where the vendor uses one' },
+  { id: 'none', label: 'Wired only', desc: 'No access points or controllers' },
 ]
 
 const TRAFFIC_PATTERNS: Array<{ id: TrafficPattern; label: string }> = [
@@ -128,6 +139,7 @@ export function Step2Requirements() {
   const {
     useCase,
     redundancyModel, trafficPattern, totalEndpoints, bandwidthPerServer, oversubscription,
+    campusTopology, campusWireless, setCampusTopology, setCampusWireless,
     underlayProtocol, overlayProtocols, protoFeatures, compliance, appTypes, numSites,
     vpnType, nacOptions, additionalNotes, vendorPrefs,
     cloudProviders, dcTopology, coloProvider, dcEdgeVendor, bgpAsn, orgCidr, aviatrixOptions,
@@ -215,6 +227,38 @@ export function Step2Requirements() {
             ))}
           </div>
         </Card>
+
+        {useCase === 'campus' && (
+          <Card>
+            <h3 className="text-sm font-semibold text-gray-300 mb-3">Campus Design</h3>
+            <div className="space-y-4">
+              {[
+                { label: 'Topology', value: campusTopology, set: (v: string) => setCampusTopology(v as CampusTopology), options: CAMPUS_TOPOLOGIES },
+                { label: 'Wireless LAN', value: campusWireless, set: (v: string) => setCampusWireless(v as CampusWireless), options: CAMPUS_WIRELESS },
+              ].map(g => (
+                <div key={g.label} role="group" aria-label={g.label}>
+                  <div className="text-xs text-gray-400 mb-1.5">{g.label}</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {g.options.map(o => (
+                      <button
+                        key={o.id}
+                        onClick={() => g.set(o.id)}
+                        aria-pressed={g.value === o.id}
+                        className={cn(
+                          'p-3 rounded-xl border text-left transition-all cursor-pointer',
+                          g.value === o.id ? 'border-blue-500 bg-blue-600/20' : 'border-white/10 bg-white/5 hover:border-white/30',
+                        )}
+                      >
+                        <div className={cn('text-sm font-semibold', g.value === o.id ? 'text-blue-300' : 'text-gray-200')}>{o.label}</div>
+                        <div className="text-xs text-gray-500 mt-0.5">{o.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
 
         {/* Traffic Pattern */}
         <Card>

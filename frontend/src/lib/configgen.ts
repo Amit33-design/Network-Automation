@@ -726,10 +726,13 @@ export const FW_HANDOFF_WILDCARD = '0.0.0.7'
 export function fwHandoffPlan(
   dev: BOMDevice,
   allDevices: BOMDevice[],
-  role: 'border-leaf' | 'distribution',
+  role: 'border-leaf' | 'distribution' | 'core',
 ): FwHandoffLink[] {
   const clusters = firewallClusters(allDevices)
   if (!clusters.length) return []
+  // AQ14: in a three-tier campus the perimeter lands on the core, once, not on
+  // every distribution pair.
+  if (role === 'distribution' && campusCores(allDevices).length) return []
   if (role === 'border-leaf' && !isBorderLeaf(dev, allDevices)) return []
   const peers = role === 'border-leaf'
     ? borderLeaves(allDevices)
@@ -740,7 +743,7 @@ export function fwHandoffPlan(
   // free for the fabric/core links and the peer-link (Z3/Z4).
   const firstFree = role === 'border-leaf'
     ? leafHostPortMax(dev, allDevices) + 1
-    : Math.max(1, (dev.ports || 48) - fwCount + 1)
+    : Math.max(1, (role === 'core' ? coreAccessMax(dev) : dev.ports || 48) - fwCount + 1)
   const out: FwHandoffLink[] = []
   let port = firstFree
   for (const c of clusters) {
@@ -765,14 +768,14 @@ export function fwHandoffPlan(
 export function handoffPortName(dev: BOMDevice, n: number): string {
   switch (dev.vendor) {
     case 'Arista': return aristaIf(dev, n)
-    case 'Juniper': return `xe-0/0/${n - 1}`
+    case 'Juniper': return `${dev.subLayer === 'core' ? 'et' : 'xe'}-0/0/${n - 1}`
     case 'Nokia': return `ethernet-1/${n}`
     case 'NVIDIA': return `swp${n}`
     case 'Dell EMC': return `ethernet1/1/${n}`
     case 'HPE Aruba': return `1/1/${n}`
     case 'Extreme Networks': return String(n)
     case 'Fortinet': return `port${n}`
-    default: return dev.subLayer === 'distribution' ? hostIf(dev, n) : `Ethernet1/${n}`
+    default: return dev.subLayer === 'distribution' || dev.subLayer === 'core' ? hostIf(dev, n) : `Ethernet1/${n}`
   }
 }
 
@@ -818,10 +821,22 @@ export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], use
         g.ports.forEach((p, i) => out.push({ name: handoffPortName(dev, p), ip: `access VLAN ${g.vlan}`, peer: g.fws[i].hostname, kind: 'handoff' }))
       }
     }
+  } else if (dev.subLayer === 'core') {
+    out.push({ name: 'Loopback0', ip: `${campusCoreLoopback(tierIdx)}/32`, kind: 'loopback' })
+    for (const l of campusCoreLinks(dev, allDevices)) out.push({ name: l.name, ip: `${l.localIp}/31`, peer: l.peer.hostname, kind: 'fabric' })
+    const peer = coreInterconnect(dev, allDevices)
+    if (peer) out.push({ name: `SVI VLAN ${CORE_ICL.vlan}`, ip: `${peer.localIp}/31`, peer: peer.peer.hostname, kind: 'fabric' })
+    for (const g of fwHandoffSegments(fwHandoffPlan(dev, allDevices, 'core'))) {
+      out.push({ name: `SVI VLAN ${g.vlan}`, ip: `${g.ip}/${FW_HANDOFF_PREFIX}`, kind: 'handoff' })
+      g.ports.forEach((p, i) => out.push({ name: handoffPortName(dev, p), ip: `access VLAN ${g.vlan}`, peer: g.fws[i].hostname, kind: 'handoff' }))
+    }
   } else if (dev.subLayer === 'distribution' || dev.subLayer === 'access') {
     // AO3: campus switches, from the campus allocators (AN7/AN8).
     if (dev.subLayer === 'distribution') {
       out.push({ name: 'Loopback0', ip: `${roleIp('10.255.3.1', RoleSlot.CampusLoopback, tierIdx)}/32`, kind: 'loopback' })
+      for (const l of campusCoreLinks(dev, allDevices)) out.push({ name: l.name, ip: `${l.localIp}/31`, peer: l.peer.hostname, kind: 'fabric' })
+      const wl = wlcLinks(allDevices).find(x => x.dist.id === dev.id)
+      if (wl) out.push({ name: `Vlan${WLAN_VLANS.wlc.id} (WLC)`, ip: `${ipAdd(WLAN_VLANS.wlc.net, tierIdx + 1)}/24`, peer: wl.wlc.hostname, kind: 'fabric' })
     }
     out.push({ name: `Vlan${CAMPUS_VLANS.mgmt.id} (mgmt)`, ip: `${campusMgmtIp(dev, allDevices, tierIdx)}/24`, kind: 'loopback' })
     if (dev.subLayer === 'distribution') {
@@ -830,6 +845,12 @@ export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], use
         g.ports.forEach((p, i) => out.push({ name: handoffPortName(dev, p), ip: `access VLAN ${g.vlan}`, peer: g.fws[i].hostname, kind: 'handoff' }))
       }
     }
+  } else if (dev.subLayer === 'wlc') {
+    const m = campusWlcs(allDevices).findIndex(d => d.id === dev.id)
+    const link = wlcLinks(allDevices).find(l => l.wlc.id === dev.id)
+    out.push({ name: `Vlan${WLAN_VLANS.wlc.id} (WMI, shared)`, ip: `${WLAN_VLANS.wlc.ip}/24`, kind: 'loopback' })
+    if (m >= 0 && campusWlcs(allDevices).length > 1) out.push({ name: `RMI chassis ${m + 1}`, ip: `${WLAN_VLANS.wlc.rmi[m]}/24`, kind: 'loopback' })
+    link?.pairs.forEach(x => out.push({ name: x.wlcIf, ip: 'Port-channel1', peer: link.dist.hostname, kind: 'fabric' }))
   } else if (dev.subLayer === 'wan-edge') {
     // AO4: WAN edges, from the same allocators as their configs.
     if (isSdWanEdge(dev)) {
@@ -903,6 +924,14 @@ export function firewallInsideIf(fw: BOMDevice, i: number): string {
 /** Use cases whose firewall hands off to the border leaves rather than distribution. */
 const FABRIC_HANDOFF_USE_CASES = new Set<string>(['dc', 'gpu', 'multisite'])
 
+/** The switches a design's firewalls land on: border leaves, else the campus core, else distribution. */
+export function handoffPeers(allDevices: BOMDevice[], useCase: UseCase | '' = ''): { role: 'border-leaf' | 'distribution' | 'core'; peers: BOMDevice[] } {
+  if (FABRIC_HANDOFF_USE_CASES.has(useCase)) return { role: 'border-leaf', peers: borderLeaves(allDevices) }
+  const cores = campusCores(allDevices)
+  if (cores.length) return { role: 'core', peers: cores }
+  return { role: 'distribution', peers: allDevices.filter(d => d.subLayer === 'distribution') }
+}
+
 /**
  * Every handoff a firewall terminates, read from each PEER's own
  * `fwHandoffPlan` so the two ends cannot disagree — including when a peer runs
@@ -911,9 +940,7 @@ const FABRIC_HANDOFF_USE_CASES = new Set<string>(['dc', 'gpu', 'multisite'])
  * so every /31 the fabric configured pointed at an address nothing held.
  */
 export function firewallHandoffs(fw: BOMDevice, allDevices: BOMDevice[], useCase: UseCase | '' = ''): FirewallHandoff[] {
-  const fabric = FABRIC_HANDOFF_USE_CASES.has(useCase)
-  const role = fabric ? 'border-leaf' : 'distribution'
-  const peers = fabric ? borderLeaves(allDevices) : allDevices.filter(d => d.subLayer === 'distribution')
+  const { role, peers } = handoffPeers(allDevices, useCase)
   const out: FirewallHandoff[] = []
   for (const peer of peers) {
     const x = fwHandoffPlan(peer, allDevices, role).find(y => y.fw.id === fw.id)
@@ -928,9 +955,7 @@ export function firewallHandoffs(fw: BOMDevice, allDevices: BOMDevice[], useCase
  * and the cluster's floating address.
  */
 export function firewallTransitPlan(allDevices: BOMDevice[], useCase: UseCase | '' = ''): Array<FwHandoffSegment & { peer: BOMDevice }> {
-  const fabric = FABRIC_HANDOFF_USE_CASES.has(useCase)
-  const role = fabric ? 'border-leaf' : 'distribution'
-  const peers = fabric ? borderLeaves(allDevices) : allDevices.filter(d => d.subLayer === 'distribution')
+  const { role, peers } = handoffPeers(allDevices, useCase)
   return peers.flatMap(peer => fwHandoffSegments(fwHandoffPlan(peer, allDevices, role)).map(g => ({ ...g, peer })))
 }
 
@@ -952,7 +977,7 @@ export function firewallMemberPort(fw: BOMDevice, allDevices: BOMDevice[], i: nu
 export interface PortPair {
   a: PortEnd
   b: PortEnd
-  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'host'
+  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host'
 }
 /**
  * One end of a cabled pair. `unconfigured` marks an end the config engine
@@ -1046,8 +1071,25 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
       })
     })
   }
+  // AQ15: access points and wireless controllers.
+  for (const acc of allDevices.filter(d => d.subLayer === 'access')) {
+    for (const x of accessApPorts(acc, allDevices)) {
+      out.push({ a: { device: acc.hostname, iface: x.name }, b: { device: x.ap.hostname, iface: 'eth0', unconfigured: true }, kind: 'ap' })
+    }
+  }
+  const wlcs = campusWlcs(allDevices)
+  if (wlcs.length === 2) out.push({ a: { device: wlcs[0].hostname, iface: 'RP' }, b: { device: wlcs[1].hostname, iface: 'RP' }, kind: 'peer-link' })
+  for (const l of wlcLinks(allDevices)) {
+    for (const x of l.pairs) out.push({ a: { device: l.dist.hostname, iface: x.distIf }, b: { device: l.wlc.hostname, iface: x.wlcIf }, kind: 'wlc' })
+  }
+  // AQ14: routed /31s from every distribution switch to both core switches.
+  for (const core of campusCores(allDevices)) {
+    for (const l of campusCoreLinks(core, allDevices)) {
+      out.push({ a: { device: core.hostname, iface: l.name }, b: { device: l.peer.hostname, iface: l.peerName }, kind: 'core' })
+    }
+  }
   // HA peer-links: consecutive pair members, member port i to member port i.
-  for (const tier of ['leaf', 'distribution']) {
+  for (const tier of ['leaf', 'distribution', 'core']) {
     const devs = allDevices.filter(d => d.subLayer === tier && peerLinkPorts(d).length > 0)
     for (let i = 0; i + 1 < devs.length; i += 2) {
       const [a, b] = [peerLinkPorts(devs[i]), peerLinkPorts(devs[i + 1])]
@@ -1059,9 +1101,7 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
     }
   }
   out.push(...hostPortPlan(allDevices))
-  const fabric = FABRIC_HANDOFF_USE_CASES.has(useCase)
-  const role = fabric ? 'border-leaf' : 'distribution'
-  const peers = fabric ? borderLeaves(allDevices) : allDevices.filter(d => d.subLayer === 'distribution')
+  const { role, peers } = handoffPeers(allDevices, useCase)
   for (const peer of peers) {
     for (const x of fwHandoffPlan(peer, allDevices, role)) {
       const i = firewallHandoffs(x.fw, allDevices, useCase).findIndex(h => h.peer.id === peer.id)
@@ -1083,12 +1123,21 @@ export function firewallInsideNets(useCase: UseCase | '' = '', allDevices: BOMDe
         { cidr: '10.10.0.0/16',  net: '10.10.0.0',  mask: '255.255.0.0', label: 'tenant subnets' },
         { cidr: '10.255.0.0/16', net: '10.255.0.0', mask: '255.255.0.0', label: 'fabric loopbacks' },
       ]
-    : (peer ? [campusBlockOf(peer, allDevices)] : campusBlocks(allDevices)).flatMap(({ id, mgmt }) => {
+    : (peer && peer.subLayer !== 'core' ? [campusBlockOf(peer, allDevices)] : campusBlocks(allDevices)).flatMap(({ id, mgmt }) => {
         // Each block's networks are reached only through its own pair.
         const p = id === 1 ? 'site' : `block${id}`
         return [
           { cidr: `<CHANGE-ME-${p}-data-subnet>`, net: `<CHANGE-ME-${p}-data-network>`, mask: `<CHANGE-ME-${p}-data-mask>`, label: `VLAN ${CAMPUS_VLANS.data.id} ${CAMPUS_VLANS.data.name}` },
           { cidr: mgmt.subnet, net: mgmt.net, mask: '255.255.255.0', label: 'campus MGMT' },
+          ...(campusAps(allDevices).length ? [{ cidr: `<CHANGE-ME-${p}-ap-subnet>`, net: `<CHANGE-ME-${p}-ap-network>`, mask: `<CHANGE-ME-${p}-ap-mask>`, label: `VLAN ${WLAN_VLANS.ap.id} ${WLAN_VLANS.ap.name}` }] : []),
+          // Tunnelled client VLANs live on the first block, where the controllers are.
+          ...(id === 1 && campusWlcs(allDevices).length ? [
+            { cidr: WLAN_VLANS.wlc.subnet, net: WLAN_VLANS.wlc.net, mask: '255.255.255.0', label: 'wireless controllers' },
+            ...[WLAN_VLANS.corp, WLAN_VLANS.guest].map(v => {
+              const k = v.name.toLowerCase()
+              return { cidr: `<CHANGE-ME-${k}-subnet>`, net: `<CHANGE-ME-${k}-network>`, mask: `<CHANGE-ME-${k}-mask>`, label: `VLAN ${v.id} ${v.name}` }
+            }),
+          ] : []),
         ]
       })
 }
@@ -1186,6 +1235,12 @@ export function peerLinkPorts(dev: BOMDevice): string[] {
       : Math.max(1, (dev.ports || 48) - (dev.uplinks || 0) - 1)
     return [handoffPortName(dev, p1), handoffPortName(dev, p1 + 1)]
   }
+  if (dev.subLayer === 'core') {
+    // AQ14: the core interconnect — the dedicated uplink block when the SKU has
+    // one, else the last two ports.
+    if (dev.uplinkStart) return [uplinkIf(dev, 1), uplinkIf(dev, 2)]
+    return [campusDownlinkPort(dev, (dev.ports || 32) - 1), campusDownlinkPort(dev, dev.ports || 32)]
+  }
   if (dev.subLayer === 'distribution' && dev.vendor === 'Cisco') {
     // On the 100G uplink block, below the core uplink (Z4).
     return [uplinkIf(dev, 1), uplinkIf(dev, Math.min(2, dev.uplinks || 4))]
@@ -1222,7 +1277,7 @@ export function campusAccessUplinks(dev: BOMDevice): [string, string] {
 export function campusDownlinkPort(dev: BOMDevice, n: number): string {
   switch (dev.vendor) {
     case 'Arista': return aristaIf(dev, n)
-    case 'Juniper': return `xe-0/0/${n - 1}`
+    case 'Juniper': return `${dev.subLayer === 'core' ? 'et' : 'xe'}-0/0/${n - 1}`
     case 'Fortinet': return `port${n}`
     case 'HPE Aruba': return `1/1/${n}`
     case 'Extreme Networks': return String(n)
@@ -1232,7 +1287,7 @@ export function campusDownlinkPort(dev: BOMDevice, n: number): string {
 
 /** Highest access-facing downlink port of a campus distribution switch (the firewall handoff takes the top). */
 export function campusDownlinkMax(dev: BOMDevice, allDevices: BOMDevice[]): number {
-  const fw = fwHandoffPlan(dev, allDevices, 'distribution').length
+  const fw = fwHandoffPlan(dev, allDevices, 'distribution').length + (wlcLinks(allDevices).find(l => l.dist.id === dev.id)?.pairs.length ?? 0)
   const ports = dev.ports || 48
   return Math.max(1, ports - (dev.vendor === 'HPE Aruba' ? Math.max(4, fw) : fw))
 }
@@ -1320,7 +1375,7 @@ export interface AddressRange {
 export const ADDRESS_PLAN: AddressRange[] = [
   { label: 'FIREWALL HA LINKS',  prefix: '10.97.0.0/16',  purpose: 'Back-to-back control (HA1) and sync (HA2) /30s between the units of a firewall HA cluster (AN10)' },
   { label: 'FIREWALL HANDOFF',   prefix: '10.98.0.0/16',  purpose: '/29 per switch × firewall HA cluster: switch SVI .1, floating firewall .2, standby .3 (AN10)' },
-  { label: 'P2P FABRIC LINKS',   prefix: '10.99.0.0/16',  purpose: '/31 per leaf↔spine link, flat index (Z7)' },
+  { label: 'P2P FABRIC LINKS',   prefix: '10.99.0.0/16',  purpose: '/31 per leaf↔spine link, flat index (Z7); in a campus, per distribution↔core link (AQ14)' },
   { label: 'ROLE OVERFLOW',      prefix: '10.128.0.0/14', purpose: 'Reserved — loopbacks past the 254th device of a role (Z7). Do NOT allocate.' },
   { label: 'SD-WAN SERVICE VPN', prefix: '10.101.0.0/16', purpose: 'Per-site LAN (10.101.<site>.x) and guest (10.101.<128+site>.x) on an SD-WAN edge',
     useCases: ['wan', 'multisite', 'multicloud', 'aviatrix'] },
@@ -1330,7 +1385,7 @@ export const ADDRESS_PLAN: AddressRange[] = [
     useCases: ['oran'] },
   { label: 'MLAG PEERING',       prefix: '10.253.0.0/16', purpose: '/31 per MLAG pair across the peer-link (Z7)' },
   { label: 'VTEP / vPC VIP',     prefix: '10.254.0.0/16', purpose: 'Anycast VTEP source and vPC virtual IP (X7)' },
-  { label: 'LOOPBACKS + MGMT SVI', prefix: '10.255.0.0/16', purpose: 'Router-IDs (spine .1.x, leaf .2.x, campus .3.x, WAN edge .4.x) and the campus management SVIs (one /24 per distribution block from .99.0, gateway .254)' },
+  { label: 'LOOPBACKS + MGMT SVI', prefix: '10.255.0.0/16', purpose: 'Router-IDs (spine .1.x, leaf .2.x, campus .3.x, WAN edge .4.x, campus core .5.x) and the campus management SVIs (wireless controllers .98.x; one /24 per distribution block from .99.0, gateway .254)' },
   { label: 'TENANT / SERVER',    prefix: '10.10.0.0/16',  purpose: 'Anycast gateway and tenant subnets behind the fabric; also the SD-WAN system-ip block at 10.10.101.x' },
 ]
 
@@ -1342,6 +1397,7 @@ export const RoleSlot = {
   CampusLoopback: 4,
   CampusMgmt:     5,
   WanLoopback:    6,
+  CoreLoopback:   7,
 } as const
 type RoleSlot = (typeof RoleSlot)[keyof typeof RoleSlot]
 
@@ -1584,6 +1640,146 @@ export function campusMgmtIp(dev: BOMDevice, allDevices: BOMDevice[], idx = 0): 
 export function campusUplinkPeers(dev: BOMDevice, allDevices: BOMDevice[]): string[] {
   const peers = campusBlockOf(dev, allDevices).dists.slice(0, 2).map(d => d.hostname)
   return peers.length ? peers : ['distribution 1', 'distribution 2']
+}
+
+// ── Campus core (AQ14) ────────────────────────────────────────────────────────
+// Two core switches, routed /31s to every distribution switch, OSPF area 0. No
+// user VLAN reaches the core. The pair is joined by a two-member LACP trunk
+// that carries only services VLANs: the /31 between the cores rides on an SVI.
+
+/** Core interconnect: its own VLAN and /31, at the top of the P2P range. */
+export const CORE_ICL = { vlan: 97, name: 'CORE-INTERCONNECT', net: '10.99.255.0' } as const
+
+/** First VLAN of the distribution↔core links on platforms that route only on SVIs (FortiSwitch). */
+const CORE_P2P_VLAN_BASE = 3801
+
+export function campusCores(allDevices: BOMDevice[]): BOMDevice[] {
+  return allDevices.filter(d => d.subLayer === 'core').slice(0, 2)
+}
+
+export function campusCoreLoopback(idx: number): string {
+  return roleIp('10.255.5.1', RoleSlot.CoreLoopback, idx)
+}
+
+/** Highest core port below the interconnect: links, services and firewalls share 1..n. */
+function coreAccessMax(dev: BOMDevice): number {
+  return (dev.ports || 32) - (dev.uplinkStart ? 0 : 2)
+}
+
+/** The two uplinks of a distribution switch, to core 1 and core 2. */
+export function campusCoreUplinks(dev: BOMDevice): [string, string] {
+  const p = dev.ports || 48
+  switch (dev.vendor) {
+    case 'Arista': return [aristaIf(dev, p + 1), aristaIf(dev, p + 2)]
+    case 'Juniper': return [`et-0/0/${p}`, `et-0/0/${p + 1}`]
+    case 'Fortinet': return [`port${p + 1}`, `port${p + 2}`]
+    case 'HPE Aruba': return [`1/1/${p + 1}`, `1/1/${p + 2}`]
+    // EXOS and IOS-XE keep the first two uplinks for the pair's peer-link.
+    case 'Extreme Networks': return [String(p + 3), String(p + 4)]
+    default: return [uplinkIf(dev, 3), uplinkIf(dev, 4)]
+  }
+}
+
+export interface CampusCoreLink {
+  name: string; peerName: string; peer: BOMDevice
+  localIp: string; peerIp: string; net: string
+  /** VLAN of the link where the platform needs an SVI for it. */
+  vlan: number
+}
+
+/** Core↔distribution links as either end sees them: core port n serves distribution switch n. */
+export function campusCoreLinks(dev: BOMDevice, allDevices: BOMDevice[]): CampusCoreLink[] {
+  const cores = campusCores(allDevices)
+  const dists = allDevices.filter(d => d.subLayer === 'distribution')
+  const link = (c: number, i: number): CampusCoreLink => {
+    const net = ipAdd('10.99.0.0', (i * 2 + c) * 2)
+    const core = { name: campusDownlinkPort(cores[c], i + 1), ip: net }
+    const dist = { name: campusCoreUplinks(dists[i])[c], ip: ipAdd(net, 1) }
+    const [me, other, peer] = dev.subLayer === 'core' ? [core, dist, dists[i]] : [dist, core, cores[c]]
+    return { name: me.name, peerName: other.name, peer, localIp: me.ip, peerIp: other.ip, net, vlan: CORE_P2P_VLAN_BASE + i * 2 + c }
+  }
+  if (dev.subLayer === 'core') {
+    const c = cores.findIndex(d => d.id === dev.id)
+    return c < 0 ? [] : dists.slice(0, coreAccessMax(dev)).map((_, i) => link(c, i))
+  }
+  const i = dists.findIndex(d => d.id === dev.id)
+  return i < 0 ? [] : cores.map((_, c) => link(c, i))
+}
+
+/** This core's end of the core-to-core /31. */
+export function coreInterconnect(dev: BOMDevice, allDevices: BOMDevice[]): { peer: BOMDevice; localIp: string; peerIp: string } | undefined {
+  const cores = campusCores(allDevices)
+  const i = cores.findIndex(d => d.id === dev.id)
+  if (i < 0 || cores.length < 2) return undefined
+  return { peer: cores[1 - i], localIp: ipAdd(CORE_ICL.net, i), peerIp: ipAdd(CORE_ICL.net, 1 - i) }
+}
+
+// ── Campus wireless (AQ15) ────────────────────────────────────────────────────
+// Three architectures, by access-switch vendor:
+//  - Cisco: a Catalyst 9800 HA pair on the first distribution pair, client
+//    traffic tunnelled to it (CAPWAP), so client VLANs exist only there.
+//  - Fortinet: the FortiGate is the controller; traffic is tunnelled to it.
+//  - Juniper, Arista, HPE Aruba, Extreme: managed from the vendor's cloud. The
+//    AP bridges clients into the data VLAN at the access switch.
+
+export const WLAN_VLANS = {
+  ap:    { id: 30, name: 'AP-MGMT' },
+  corp:  { id: 40, name: 'WLAN-CORP' },
+  guest: { id: 50, name: 'WLAN-GUEST' },
+  wlc:   { id: 98, name: 'WIRELESS-MGMT', subnet: '10.255.98.0/24', net: '10.255.98.0', vip: '10.255.98.254', ip: '10.255.98.10', rmi: ['10.255.98.11', '10.255.98.12'] },
+} as const
+
+const CLOUD_WLAN: Record<string, string> = {
+  Juniper: 'Juniper Mist', Arista: 'Arista CloudVision CUE', 'HPE Aruba': 'HPE Aruba Networking Central', 'Extreme Networks': 'ExtremeCloud IQ',
+}
+
+const campusAps = (all: BOMDevice[]) => all.filter(d => d.subLayer === 'ap')
+const campusWlcs = (all: BOMDevice[]) => all.filter(d => d.subLayer === 'wlc').slice(0, 2)
+
+/** How this design's access points are controlled, or undefined when it has none. */
+export function wirelessControl(allDevices: BOMDevice[]): { mode: 'wlc' | 'fortigate' | 'cloud'; label: string } | undefined {
+  const ap = campusAps(allDevices)[0]
+  if (!ap) return undefined
+  if (ap.vendor === 'Fortinet') return { mode: 'fortigate', label: 'FortiGate wireless controller' }
+  if (CLOUD_WLAN[ap.vendor]) return { mode: 'cloud', label: `cloud-managed (${CLOUD_WLAN[ap.vendor]})` }
+  return { mode: 'wlc', label: 'Catalyst 9800 HA SSO pair' }
+}
+
+/** Access points on one access switch: dealt round-robin, taking the top host ports. */
+export function accessApPorts(dev: BOMDevice, allDevices: BOMDevice[]): Array<{ n: number; name: string; ap: BOMDevice }> {
+  const access = allDevices.filter(d => d.subLayer === 'access')
+  const i = access.findIndex(d => d.id === dev.id)
+  if (i < 0) return []
+  return campusAps(allDevices).filter((_, k) => k % access.length === i)
+    .map((ap, j) => ({ n: (dev.ports || 48) - j, ap }))
+    .filter(x => x.n >= 1)
+    .map(x => ({ ...x, name: accessHostPort(dev, x.n) }))
+    .reverse()
+}
+
+/** Host port `n` of a campus access switch, as its config names it. */
+function accessHostPort(dev: BOMDevice, n: number): string {
+  return dev.vendor === 'Juniper' ? `ge-0/0/${n - 1}` : campusDownlinkPort(dev, n)
+}
+
+/** Highest user port of an access switch, below its access points. */
+function accessUserMax(dev: BOMDevice, allDevices: BOMDevice[]): number {
+  return Math.max(1, (dev.ports || 48) - accessApPorts(dev, allDevices).length)
+}
+
+export interface WlcLink { wlc: BOMDevice; dist: BOMDevice; pairs: Array<{ wlcIf: string; distIf: string }> }
+
+/** Controller uplinks: unit n takes a two-member LACP bundle to member n of the first distribution pair. */
+export function wlcLinks(allDevices: BOMDevice[]): WlcLink[] {
+  const wlcs = campusWlcs(allDevices)
+  if (!wlcs.length) return []
+  const dists = campusBlocks(allDevices)[0].dists
+  return wlcs.flatMap((wlc, m) => {
+    const dist = dists[m]
+    if (!dist) return []
+    const top = (dist.ports || 48) - fwHandoffPlan(dist, allDevices, 'distribution').length
+    return [{ wlc, dist, pairs: [0, 1].map(k => ({ wlcIf: hostIf(wlc, k), distIf: campusDownlinkPort(dist, top - 1 + k) })) }]
+  })
 }
 
 /** Site-assigned user addressing differs per block, so its placeholders do too. */
@@ -3690,6 +3886,9 @@ commit
 // get PortFast + BPDU Guard. Distribution pair runs HSRPv2 for the SVI default
 // gateways (active/standby). IGMP snooping (+ querier on distribution) is added
 // when voice/video app types are present.
+/** Port-channel number of a controller bundle, clear of the peer-link numbers. */
+const WLC_PO = 98
+
 function iosxeCampusConfig(dev: BOMDevice, idx: number, appTypes: AppType[], allDevices: BOMDevice[] = []): string {
   idx = roleIndex(dev, allDevices, idx)
   const isDist = dev.subLayer === 'distribution'
@@ -3704,12 +3903,21 @@ function iosxeCampusConfig(dev: BOMDevice, idx: number, appTypes: AppType[], all
   const hasVoice = appTypes.includes('voice')
   const hasVideo = appTypes.includes('video')
   const needsIgmp = hasVoice || hasVideo
+  const aps = accessApPorts(dev, allDevices)
+  const hasAp = campusAps(allDevices).length > 0
+  // The controllers sit on the first distribution pair, with the client VLANs.
+  const wlc = campusWlcs(allDevices).length > 0 && campusBlockOf(dev, allDevices).id === 1 ? wlcLinks(allDevices).find(l => l.dist.id === dev.id) : undefined
+  const trunkVlans = ['10', ...(hasVoice ? ['20'] : []), ...(hasAp ? ['30'] : []), '99'].join(',')
 
   const vlanBlock = `vlan 10
   name DATA
 ${hasVoice ? `vlan 20
   name VOICE
-` : ''}vlan 99
+` : ''}${hasAp ? `vlan ${WLAN_VLANS.ap.id}
+  name ${WLAN_VLANS.ap.name}
+` : ''}${wlc ? [WLAN_VLANS.corp, WLAN_VLANS.guest, WLAN_VLANS.wlc].map(v => `vlan ${v.id}
+  name ${v.name}
+`).join('') : ''}vlan 99
   name MGMT-NATIVE`
 
   if (isDist) {
@@ -3729,7 +3937,7 @@ ${hasVoice ? `vlan 20
     // Firewall handoff eats the TOP of the host block (same discipline as the
     // border leaf, Z3), so it can never collide with the access downlinks.
     const fwLinks = fwHandoffPlan(dev, allDevices, 'distribution')
-    const downlinkMax = Math.max(1, (dev.ports || 48) - fwLinks.length)
+    const downlinkMax = campusDownlinkMax(dev, allDevices)
     const fwSegs = fwHandoffSegments(fwLinks)
     const fwHandoffBlock = fwLinks.length ? `
 ! ── FIREWALL HANDOFF (AN10) ──────────────────────────────────────────────────
@@ -3750,15 +3958,37 @@ ${fwLinks.map(x => `interface ${x.name}
 ${fwSegs.map(g => `interface Vlan${g.vlan}
   description FW-TRANSIT to ${g.fws.map(f => f.hostname).join(' / ')}
   ip address ${g.ip} ${FW_HANDOFF_MASK}
-  ip ospf 10 area 0
+  ip ospf 1 area 0
   no shutdown`).join('\n!\n')}
 !
 ${fwSegs.map(g => `ip route 0.0.0.0 0.0.0.0 ${g.fwIp}`).join('\n')}
 !
-router ospf 10
+router ospf 1
 ${fwSegs.map(g => `  network ${g.net} ${FW_HANDOFF_WILDCARD} area 0`).join('\n')}
   default-information originate
 !` : ''
+    // AQ14: with a core in the design both uplinks are addressed /31s; without
+    // one the port stays reserved for whatever this pair will uplink to.
+    const coreLinks = campusCoreLinks(dev, allDevices)
+    const coreUplinkBlock = coreLinks.length ? coreLinks.map((l, i) => `interface ${l.name}
+  description UPLINK-TO-CORE-${i + 1}: ${l.peer.hostname} ${l.peerName}
+  no switchport
+  ip address ${l.localIp} 255.255.255.254
+  ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>
+  ip ospf network point-to-point
+  no shutdown`).join('\n!\n') : `interface ${coreUplinkIf}
+  description UPLINK-TO-CORE
+  no switchport
+  ip address <CHANGE-ME-core-uplink-ip> <CHANGE-ME-core-uplink-mask>
+  ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>
+  ip ospf network point-to-point
+  no shutdown`
+    const trackBlock = coreLinks.length > 1
+      ? `! HSRP gives up the gateway only when BOTH core uplinks are down.
+${coreLinks.map((l, i) => `track ${11 + i} interface ${l.name} line-protocol`).join('\n')}
+track 1 list boolean or
+${coreLinks.map((_, i) => `  object ${11 + i}`).join('\n')}`
+      : `track 1 interface ${coreUplinkIf} line-protocol`
     const igmpBlock = needsIgmp ? `
 ! ── IGMP SNOOPING / QUERIER (voice/video app types present) ──────────────────
 ip igmp snooping
@@ -3778,6 +4008,50 @@ interface Vlan20
   standby 20 track 1 decrement 20
 ` : ''
 
+    // AQ15: gateways for the AP VLAN and, on the controllers' pair, the WLANs.
+    const wlSvi = (v: { id: number; name: string }, ip: string, mask: string, vip: string, extra = '') => `!
+interface Vlan${v.id}
+  description ${v.name}
+  ip address ${ip} ${mask}
+${extra}  no ip redirects
+  standby version 2
+  standby ${v.id} ip ${vip}
+  standby ${v.id} priority ${hsrpPriority}
+  standby ${v.id} preempt delay minimum 60
+  standby ${v.id} track 1 decrement 20
+`
+    const helper = '  ip helper-address <CHANGE-ME-dhcp-server-ip>\n'
+    const site = (v: { id: number; name: string }, extra = '') => wlSvi(v, `<CHANGE-ME-vlan${v.id}-ip>`, `<CHANGE-ME-vlan${v.id}-mask>`, `<CHANGE-ME-vlan${v.id}-vip>`, helper + extra)
+    const wirelessSvis = `${hasAp ? `${site(WLAN_VLANS.ap)}! The AP scope must return option 43 (f104.<WLC address in hex>) so an access
+! point can find its controller at ${WLAN_VLANS.wlc.ip}.
+` : ''}${wlc ? `!
+ip access-list extended GUEST-IN
+  permit udp any any eq bootps
+  permit udp any host <CHANGE-ME-dns-ip> eq domain
+  deny   ip any 10.0.0.0 0.255.255.255
+  deny   ip any 172.16.0.0 0.15.255.255
+  deny   ip any 192.168.0.0 0.0.255.255
+  permit ip any any
+${site(WLAN_VLANS.corp)}${site(WLAN_VLANS.guest, '  ip access-group GUEST-IN in\n')}${wlSvi(WLAN_VLANS.wlc, ipAdd(WLAN_VLANS.wlc.net, idx + 1), '255.255.255.0', WLAN_VLANS.wlc.vip)}` : ''}`
+    const wlcBlock = wlc ? `
+! ── WIRELESS CONTROLLER ${wlc.wlc.hostname} (LACP, AQ15) ─────────────────────
+interface Port-channel${WLC_PO}
+  description WLC: ${wlc.wlc.hostname}
+  switchport mode trunk
+  switchport trunk native vlan 99
+  switchport trunk allowed vlan ${WLAN_VLANS.corp.id},${WLAN_VLANS.guest.id},${WLAN_VLANS.wlc.id}
+  spanning-tree portfast trunk
+!
+${wlc.pairs.map(x => `interface ${x.distIf}
+  description WLC: ${wlc.wlc.hostname} ${x.wlcIf}
+  switchport mode trunk
+  switchport trunk native vlan 99
+  switchport trunk allowed vlan ${WLAN_VLANS.corp.id},${WLAN_VLANS.guest.id},${WLAN_VLANS.wlc.id}
+  channel-group ${WLC_PO} mode active
+  no shutdown`).join('\n!\n')}
+!` : ''
+    const extraNets = [...(hasVoice ? [20] : []), ...(hasAp ? [WLAN_VLANS.ap.id] : []), ...(wlc ? [WLAN_VLANS.corp.id, WLAN_VLANS.guest.id] : [])]
+
     return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
 ! Role   : Campus Distribution (HA pair with ${peerHostname})
@@ -3790,6 +4064,8 @@ ${mgmtBlock(dev.hostname, 'Vlan99')}
 !
 ! ── VLANs ─────────────────────────────────────────────────────────────────────
 ${vlanBlock}
+!
+ip routing
 !
 ! ── SPANNING TREE — distribution is root / secondary-root for HA pair with ${peerHostname} ──
 spanning-tree mode rapid-pvst
@@ -3808,7 +4084,7 @@ interface Vlan10
   standby 10 preempt delay minimum 60
   standby 10 authentication md5 key-string <CHANGE-ME-hsrp-key>
   standby 10 track 1 decrement 20
-${voiceSvi}!
+${voiceSvi}${wirelessSvis}!
 ! ── MGMT SVI (Vlan99 — the mgmt plane sources from this; C-1) ────────────────
 ! Z4/C-7: the .254 the access switches point at was owned by NOBODY, so the
 ! whole campus mgmt plane (and therefore RADIUS) was unreachable and every
@@ -3821,7 +4097,7 @@ interface Vlan99
   standby 99 priority ${hsrpPriority}
   standby 99 preempt delay minimum 60
 !
-track 1 interface ${coreUplinkIf} line-protocol
+${trackBlock}
 !
 ! ── LOOPBACK (router-id) ─────────────────────────────────────────────────────
 interface Loopback0
@@ -3829,22 +4105,18 @@ interface Loopback0
   ip address ${lo0ip} 255.255.255.255
 !
 ! ── UPLINK TO CORE (routed, OSPF w/ md5 — C-5) ───────────────────────────────
-interface ${coreUplinkIf}
-  description UPLINK-TO-CORE
-  no switchport
-  ip address <CHANGE-ME-core-uplink-ip> <CHANGE-ME-core-uplink-mask>
-  ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>
-  ip ospf network point-to-point
-  no shutdown
+${coreUplinkBlock}
 !
 ! ── UNDERLAY: OSPF only (no IS-IS on campus) ─────────────────────────────────
 router ospf 1
   router-id ${lo0ip}
   passive-interface default
-  no passive-interface ${coreUplinkIf}
+${(coreLinks.length ? coreLinks.map(l => l.name) : [coreUplinkIf]).map(n => `  no passive-interface ${n}`).join('\n')}
   network ${lo0ip} 0.0.0.0 area 0
-  network <CHANGE-ME-core-uplink-ip> <CHANGE-ME-wildcard> area 0
-  network <CHANGE-ME-vlan10-ip> <CHANGE-ME-wildcard> area 0
+${coreLinks.length ? coreLinks.map(l => `  network ${l.net} 0.0.0.1 area 0`).join('\n') : '  network <CHANGE-ME-core-uplink-ip> <CHANGE-ME-wildcard> area 0'}
+  network <CHANGE-ME-vlan10-ip> <CHANGE-ME-wildcard> area 0${extraNets.map(v => `
+  network <CHANGE-ME-vlan${v}-ip> <CHANGE-ME-wildcard> area 0`).join('')}${wlc ? `
+  network ${WLAN_VLANS.wlc.net} 0.0.0.255 area 0` : ''}
   ! Z4/C-7: the mgmt subnet was in NO network statement, so nothing outside
   ! the local VLAN could reach it — RADIUS, TACACS, syslog and NTP all dead.
   network ${mgmt.net} 0.0.0.255 area 0
@@ -3855,15 +4127,15 @@ interface range ${hostIf(dev, 1)}-${downlinkMax}
   description DOWNLINK-TO-ACCESS
   switchport mode trunk
   switchport trunk native vlan 99
-  switchport trunk allowed vlan 10${hasVoice ? ',20' : ''},99
+  switchport trunk allowed vlan ${trunkVlans}
   no shutdown
-!${fwHandoffBlock}
+!${fwHandoffBlock}${wlcBlock}
 ! ── PEER LINK to ${peerHostname} (L2 trunk for SVI / HSRP heartbeat) ─────────
 interface Port-channel${pairId}
   description PEER-LINK to ${peerHostname}
   switchport mode trunk
   switchport trunk native vlan 99
-  switchport trunk allowed vlan 10${hasVoice ? ',20' : ''},99
+  switchport trunk allowed vlan ${trunkVlans}${wlc ? `,${WLAN_VLANS.corp.id},${WLAN_VLANS.guest.id},${WLAN_VLANS.wlc.id}` : ''}
 !
 interface ${peerLinkIf1}
   description PEER-LINK member 1 to ${peerHostname}
@@ -3882,7 +4154,7 @@ ${igmpBlock}
   // ── Access switch ──────────────────────────────────────────────────────────
   // Z4 — a C9200-48P's uplinks are the C9200-NM-4X module (TenGigabitEthernet
   // 1/1/1-4), NOT front-panel copper: all 48 in-chassis ports stay access.
-  const accessPorts = dev.uplinkStart ? dev.ports : Math.max(1, dev.ports - 2)
+  const accessPorts = dev.uplinkStart ? accessUserMax(dev, allDevices) : Math.max(1, dev.ports - 2)
   const [accessUplink1, accessUplink2] = campusAccessUplinks(dev)
   const igmpBlock = needsIgmp ? `
 ! ── IGMP SNOOPING (voice/video app types present) ────────────────────────────
@@ -3919,7 +4191,7 @@ ip default-gateway ${mgmt.vip}
 !
 ! ── DHCP SNOOPING / PORT SECURITY ─────────────────────────────────────────────
 ip dhcp snooping
-ip dhcp snooping vlan 10${hasVoice ? ',20' : ''}
+ip dhcp snooping vlan 10${hasVoice ? ',20' : ''}${hasAp ? ',30' : ''}
 no ip dhcp snooping information option
 !
 ! ── 802.1X / NAC (C-6) ────────────────────────────────────────────────────────
@@ -3950,14 +4222,28 @@ ${hasVoice ? '  switchport voice vlan 20\n' : ''}  switchport port-security
   storm-control broadcast level 1.00
   no shutdown
 !
-${igmpBlock}! ── UPLINKS to distribution (SPLIT trunks — one per dist member; the dist
+${aps.length ? `! ── ACCESS POINTS (AP VLAN, MAB: add the AP MAC addresses to the RADIUS server) ───
+${aps.map(x => `interface ${x.name}
+  description AP: ${x.ap.hostname}
+  switchport mode access
+  switchport access vlan ${WLAN_VLANS.ap.id}
+  authentication port-control auto
+  mab
+  authentication event server dead action authorize vlan ${WLAN_VLANS.ap.id}
+  authentication event server alive action reinitialize
+  power inline auto
+  spanning-tree portfast
+  spanning-tree bpduguard enable
+  no shutdown`).join('\n!\n')}
+!
+` : ''}${igmpBlock}! ── UPLINKS to distribution (SPLIT trunks — one per dist member; the dist
 ! pair are standalone chassis, so a cross-chassis LACP MEC would suspend a
 ! member (C-3). STP blocks one path; HSRP + RPVST handle failover.) ──────────
 interface ${accessUplink1}
   description UPLINK-1 to ${upPeer1}
   switchport mode trunk
   switchport trunk native vlan 99
-  switchport trunk allowed vlan 10${hasVoice ? ',20' : ''},99
+  switchport trunk allowed vlan ${trunkVlans}
   ip dhcp snooping trust
   no shutdown
 !
@@ -3965,7 +4251,7 @@ interface ${accessUplink2}
   description UPLINK-2 to ${upPeer2 ?? upPeer1}
   switchport mode trunk
   switchport trunk native vlan 99
-  switchport trunk allowed vlan 10${hasVoice ? ',20' : ''},99
+  switchport trunk allowed vlan ${trunkVlans}
   ip dhcp snooping trust
   no shutdown
 `
@@ -4015,11 +4301,12 @@ function fortinetFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
   // in an INSIDE zone so the policies name the zone, not a single port.
   const handoffs = firewallHandoffs(dev, allDevices, useCase)
   const insidePorts = handoffs.length ? handoffs.map((_, i) => `port${2 + i}`) : ['port2']
+  const wlanBlock = fortiWirelessBlock(allDevices)
   const insideIfBlock = handoffs.length
     ? handoffs.map((h, i) => `    edit "${insidePorts[i]}"
         set mode static
         set ip ${h.fwIp}/${FW_HANDOFF_PREFIX}
-        set allowaccess ping
+        set allowaccess ping${wlanBlock ? ' fabric' : ''}
         set type physical
         set role lan
         set description "INSIDE: ${h.peer.hostname}"
@@ -4163,7 +4450,7 @@ config system snmp user
         set priv-pwd <CHANGE-ME-snmp-priv-pass>
     next
 end
-
+${wlanBlock}
 # ── Firewall Policies ────────────────────────────────────────────────────────
 config firewall policy
     edit 1
@@ -4191,7 +4478,29 @@ config firewall policy
         set schedule "always"
         set service "ALL"
         set logtraffic all
+    next${wlanBlock ? `
+    edit 3
+        set name "WLAN-Corp"
+        set srcintf "${WLAN_VLANS.corp.name}"
+        set dstintf "INSIDE" "port1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "ALL"
+        set logtraffic all
     next
+    edit 4
+        set name "WLAN-Guest-Internet-Only"
+        set srcintf "${WLAN_VLANS.guest.name}"
+        set dstintf "port1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "ALL"
+        set logtraffic all
+    next` : ''}
 end
 
 # ── IPS / Application Control ────────────────────────────────────────────────
@@ -4210,6 +4519,528 @@ end
 `
 }
 
+// ── Catalyst 9800 wireless controller (AQ15) ─────────────────────────────────
+
+function c9800Config(dev: BOMDevice, allDevices: BOMDevice[]): string {
+  const wlcs = campusWlcs(allDevices)
+  const m = Math.max(0, wlcs.findIndex(d => d.id === dev.id))
+  const ha = wlcs.length > 1
+  const link = wlcLinks(allDevices).find(l => l.wlc.id === dev.id)
+  const { corp, guest, wlc } = WLAN_VLANS
+  const members = link?.pairs.map(x => x.wlcIf) ?? [hostIf(dev, 0), hostIf(dev, 1)]
+  // An SSO pair is one logical controller: the standby takes its whole
+  // configuration from the active, so both artifacts carry the same name.
+  const name = wlcs[0]?.hostname ?? dev.hostname
+  return `! ═══════════════════════════════════════════════════════════════
+! Device : ${dev.hostname}${ha ? ` (chassis ${m + 1} of the HA SSO pair ${wlcs.map(w => w.hostname).join(' / ')})` : ''}
+! Role   : Wireless LAN Controller
+! OS     : Cisco IOS-XE (Catalyst 9800, 17.15 or later for Wi-Fi 7 APs)
+! Model  : ${dev.model}
+! Generated by NetDesign AI — replace <CHANGE-ME-*> before deploying.
+! ═══════════════════════════════════════════════════════════════
+${ha ? `!
+! Exec commands, once per chassis before the configuration below:
+!   chassis 1 renumber ${m + 1}
+!   chassis ${m + 1} priority ${m === 0 ? 2 : 1}
+! Cable RP to RP between the two controllers.
+` : ''}
+${mgmtBlock(name, `Vlan${wlc.id}`)}
+!
+vlan ${corp.id}
+  name ${corp.name}
+vlan ${guest.id}
+  name ${guest.name}
+vlan ${wlc.id}
+  name ${wlc.name}
+!
+interface Port-channel1
+  description UPLINK to ${link?.dist.hostname ?? 'distribution'}
+  switchport mode trunk
+  switchport trunk native vlan 99
+  switchport trunk allowed vlan ${corp.id},${guest.id},${wlc.id}
+!
+${members.map((x, i) => `interface ${x}
+  description UPLINK to ${link ? `${link.dist.hostname} ${link.pairs[i].distIf}` : 'distribution'}
+  switchport mode trunk
+  switchport trunk native vlan 99
+  switchport trunk allowed vlan ${corp.id},${guest.id},${wlc.id}
+  channel-group 1 mode active
+  no shutdown`).join('\n!\n')}
+!
+interface Vlan${wlc.id}
+  description ${wlc.name}
+  ip address ${wlc.ip} 255.255.255.0
+  no shutdown
+!
+ip route 0.0.0.0 0.0.0.0 ${wlc.vip}
+!
+wireless management interface Vlan${wlc.id}
+wireless country <CHANGE-ME-country-code>
+!${ha ? `
+! ── HA SSO over the redundancy port, with RMI gateway checks ─────────────────
+redundancy
+  mode sso
+redun-management interface Vlan${wlc.id} chassis 1 address ${wlc.rmi[0]} chassis 2 address ${wlc.rmi[1]}
+management gateway-failover enable
+!` : ''}
+! ── RADIUS for WPA3-Enterprise ───────────────────────────────────────────────
+radius server NAC-1
+  address ipv4 <CHANGE-ME-radius-ip> auth-port 1812 acct-port 1813
+  key <CHANGE-ME-radius-key>
+!
+aaa group server radius WLAN-RADIUS
+  server name NAC-1
+!
+aaa authentication dot1x WLAN-DOT1X group WLAN-RADIUS
+aaa accounting identity WLAN-ACCT start-stop group WLAN-RADIUS
+!
+! ── WLANs: WPA3-Enterprise for staff, Enhanced Open (OWE) for guests ─────────
+wlan CORP 1 <CHANGE-ME-corp-ssid>
+  no security wpa wpa2
+  no security wpa akm dot1x
+  security wpa wpa3
+  security wpa akm dot1x-sha256
+  security pmf mandatory
+  security dot1x authentication-list WLAN-DOT1X
+  no shutdown
+!
+wlan GUEST 2 <CHANGE-ME-guest-ssid>
+  no security wpa wpa2
+  no security wpa akm dot1x
+  security wpa wpa3
+  security wpa akm owe
+  security pmf mandatory
+  peer-blocking drop
+  no shutdown
+!
+wireless profile policy CORP-POLICY
+  aaa-override
+  accounting-list WLAN-ACCT
+  vlan ${corp.name}
+  no shutdown
+!
+wireless profile policy GUEST-POLICY
+  vlan ${guest.name}
+  no shutdown
+!
+ap profile CAMPUS-AP
+  mgmtuser username admin password 0 <CHANGE-ME-ap-password> secret 0 <CHANGE-ME-ap-secret>
+!
+wireless tag policy CAMPUS-WLANS
+  wlan CORP policy CORP-POLICY
+  wlan GUEST policy GUEST-POLICY
+!
+wireless tag site CAMPUS-SITE
+  ap-profile CAMPUS-AP
+!
+! Every AP that joins gets the campus tags (${campusAps(allDevices).length} in this design).
+ap filter name CAMPUS
+  ap name-regex .*
+  tag policy CAMPUS-WLANS
+  tag site CAMPUS-SITE
+ap filter priority 10 filter-name CAMPUS
+!
+`
+}
+
+/** FortiGate as the campus wireless controller (tunnel-mode SSIDs). */
+function fortiWirelessBlock(allDevices: BOMDevice[]): string {
+  const ap = campusAps(allDevices)[0]
+  if (ap?.vendor !== 'Fortinet') return ''
+  const platform = (/(\d{3}[A-Z])/.exec(ap.model) ?? [])[1] ?? '<CHANGE-ME-ap-platform>'
+  const { corp, guest } = WLAN_VLANS
+  return `
+# ── WIRELESS CONTROLLER (AQ15) — ${campusAps(allDevices).length} FortiAPs, tunnel-mode SSIDs ────────
+# APs find this FortiGate through DHCP option 138 (its inside address).
+config wireless-controller setting
+    set country <CHANGE-ME-country-code>
+end
+config user radius
+    edit "NAC-1"
+        set server "<CHANGE-ME-radius-ip>"
+        set secret <CHANGE-ME-radius-key>
+    next
+end
+config wireless-controller vap
+    edit "${corp.name}"
+        set ssid "<CHANGE-ME-corp-ssid>"
+        set security wpa3-only-enterprise
+        set pmf enable
+        set auth radius
+        set radius-server "NAC-1"
+    next
+    edit "${guest.name}"
+        set ssid "<CHANGE-ME-guest-ssid>"
+        set security owe
+        set pmf enable
+        set intra-vap-privacy enable
+    next
+end
+config system interface
+    edit "${corp.name}"
+        set ip <CHANGE-ME-wlan-corp-gw> <CHANGE-ME-wlan-corp-mask>
+        set allowaccess ping
+    next
+    edit "${guest.name}"
+        set ip <CHANGE-ME-wlan-guest-gw> <CHANGE-ME-wlan-guest-mask>
+        set allowaccess ping
+    next
+end
+config system dhcp server
+    edit 40
+        set interface "${corp.name}"
+        set default-gateway <CHANGE-ME-wlan-corp-gw>
+        set netmask <CHANGE-ME-wlan-corp-mask>
+        set dns-service default
+        config ip-range
+            edit 1
+                set start-ip <CHANGE-ME-wlan-corp-dhcp-start>
+                set end-ip <CHANGE-ME-wlan-corp-dhcp-end>
+            next
+        end
+    next
+    edit 50
+        set interface "${guest.name}"
+        set default-gateway <CHANGE-ME-wlan-guest-gw>
+        set netmask <CHANGE-ME-wlan-guest-mask>
+        set dns-service default
+        config ip-range
+            edit 1
+                set start-ip <CHANGE-ME-wlan-guest-dhcp-start>
+                set end-ip <CHANGE-ME-wlan-guest-dhcp-end>
+            next
+        end
+    next
+end
+config wireless-controller wtp-profile
+    edit "CAMPUS-AP"
+        config platform
+            set type ${platform}
+        end
+        config radio-1
+            set vap-all tunnel
+        end
+        config radio-2
+            set vap-all tunnel
+        end
+        config radio-3
+            set vap-all tunnel
+        end
+    next
+end
+`
+}
+
+// ── Campus core (AQ14) — IOS-XE, EOS, AOS-CX, EXOS ───────────────────────────
+// Juniper and FortiSwitch cores are a branch of their campus generators, which
+// carry the management plane inline.
+
+interface CoreCtx {
+  idx: number; lo: string; links: CampusCoreLink[]
+  icl?: { peer: BOMDevice; localIp: string; peerIp: string }
+  iclPorts: string[]; segs: FwHandoffSegment[]; fwLinks: FwHandoffLink[]
+}
+
+function coreCtx(dev: BOMDevice, idx: number, allDevices: BOMDevice[]): CoreCtx {
+  idx = roleIndex(dev, allDevices, idx)
+  const fwLinks = fwHandoffPlan(dev, allDevices, 'core')
+  return {
+    idx, lo: campusCoreLoopback(idx), links: campusCoreLinks(dev, allDevices),
+    icl: coreInterconnect(dev, allDevices), iclPorts: peerLinkPorts(dev), segs: fwHandoffSegments(fwLinks), fwLinks,
+  }
+}
+
+function coreBanner(dev: BOMDevice, os: string, peer?: BOMDevice, c = '!'): string {
+  return `${c} ═══════════════════════════════════════════════════════════════
+${c} Device : ${dev.hostname}
+${c} Role   : Campus Core${peer ? ` (routed pair with ${peer.hostname})` : ''}
+${c} OS     : ${os}
+${c} Model  : ${dev.model}
+${c} Generated by NetDesign AI — replace <CHANGE-ME-*> before deploying.
+${c} ═══════════════════════════════════════════════════════════════`
+}
+
+function campusCoreConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[]): string {
+  const c = coreCtx(dev, idx, allDevices)
+  switch (dev.vendor) {
+    case 'Arista': return aristaCoreConfig(dev, c)
+    case 'HPE Aruba': return arubaCoreConfig(dev, c)
+    case 'Extreme Networks': return extremeCoreConfig(dev, c)
+    default: return iosxeCoreConfig(dev, c)
+  }
+}
+
+function iosxeCoreConfig(dev: BOMDevice, { lo, links, icl, iclPorts, segs, fwLinks }: CoreCtx): string {
+  return `${coreBanner(dev, 'Cisco IOS-XE', icl?.peer)}
+
+${mgmtBlock(dev.hostname, 'Loopback0')}
+!
+interface Loopback0
+  description ROUTER-ID / MGMT-SOURCE
+  ip address ${lo} 255.255.255.255
+!
+! ── DISTRIBUTION LINKS (routed /31, OSPF point-to-point) ─────────────────────
+${links.map(l => `interface ${l.name}
+  description TO-DISTRIBUTION: ${l.peer.hostname} ${l.peerName}
+  no switchport
+  ip address ${l.localIp} 255.255.255.254
+  ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>
+  ip ospf network point-to-point
+  no shutdown`).join('\n!\n')}
+!${icl ? `
+! ── CORE INTERCONNECT to ${icl.peer.hostname} ────────────────────────────────
+vlan ${CORE_ICL.vlan}
+  name ${CORE_ICL.name}
+!
+interface Port-channel1
+  description CORE-INTERCONNECT to ${icl.peer.hostname}
+  switchport mode trunk
+  switchport trunk allowed vlan ${CORE_ICL.vlan}
+!
+${iclPorts.map(p => `interface ${p}
+  description CORE-INTERCONNECT member to ${icl.peer.hostname}
+  switchport mode trunk
+  switchport trunk allowed vlan ${CORE_ICL.vlan}
+  channel-group 1 mode active
+  no shutdown`).join('\n!\n')}
+!
+interface Vlan${CORE_ICL.vlan}
+  description ${CORE_ICL.name}
+  ip address ${icl.localIp} 255.255.255.254
+  ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>
+  ip ospf network point-to-point
+  no shutdown
+!` : ''}${segs.map(g => `
+! ── FIREWALL HANDOFF: one transit VLAN per HA cluster, both units in it ──────
+vlan ${g.vlan}
+  name FW-TRANSIT-${g.cluster + 1}
+!
+interface Vlan${g.vlan}
+  description FW-TRANSIT to ${g.fws.map(f => f.hostname).join(' / ')}
+  ip address ${g.ip} ${FW_HANDOFF_MASK}
+  no shutdown
+!
+ip route 0.0.0.0 0.0.0.0 ${g.fwIp}
+!`).join('')}${fwLinks.map(x => `
+interface ${x.name}
+  description FW-HANDOFF: ${x.fw.hostname}
+  switchport mode access
+  switchport access vlan ${x.vlan}
+  spanning-tree portfast
+  no shutdown
+!`).join('')}
+ip routing
+!
+spanning-tree mode rapid-pvst
+!
+router ospf 1
+  router-id ${lo}
+  passive-interface default
+${links.map(l => `  no passive-interface ${l.name}`).join('\n')}${icl ? `
+  no passive-interface Vlan${CORE_ICL.vlan}` : ''}
+  network ${lo} 0.0.0.0 area 0
+${links.map(l => `  network ${l.net} 0.0.0.1 area 0`).join('\n')}${icl ? `
+  network ${CORE_ICL.net} 0.0.0.1 area 0` : ''}${segs.map(g => `
+  network ${g.net} ${FW_HANDOFF_WILDCARD} area 0`).join('')}
+  area 0 authentication message-digest${segs.length ? `
+  default-information originate` : ''}
+!
+`
+}
+
+function aristaCoreConfig(dev: BOMDevice, { lo, links, icl, iclPorts, segs, fwLinks }: CoreCtx): string {
+  const p2p = `   ip ospf network point-to-point
+   ip ospf authentication message-digest
+   ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>`
+  return `${coreBanner(dev, 'Arista EOS', icl?.peer)}
+
+hostname ${dev.hostname}
+!
+${eosMgmtBlock()}
+!
+ip routing
+!
+spanning-tree mode rapid-pvst
+!
+interface Loopback0
+   description ROUTER-ID
+   ip address ${lo}/32
+!
+! ── DISTRIBUTION LINKS (routed /31, OSPF point-to-point) ─────────────────────
+${links.map(l => `interface ${l.name}
+   description TO-DISTRIBUTION: ${l.peer.hostname} ${l.peerName}
+   no switchport
+   ip address ${l.localIp}/31
+${p2p}
+!`).join('\n')}${icl ? `
+! ── CORE INTERCONNECT to ${icl.peer.hostname} ────────────────────────────────
+vlan ${CORE_ICL.vlan}
+   name ${CORE_ICL.name}
+!
+interface Port-Channel1
+   description CORE-INTERCONNECT to ${icl.peer.hostname}
+   switchport mode trunk
+   switchport trunk allowed vlan ${CORE_ICL.vlan}
+!
+${iclPorts.map(p => `interface ${p}
+   description CORE-INTERCONNECT member to ${icl.peer.hostname}
+   channel-group 1 mode active
+!`).join('\n')}
+interface Vlan${CORE_ICL.vlan}
+   description ${CORE_ICL.name}
+   ip address ${icl.localIp}/31
+${p2p}
+!` : ''}${segs.map(g => `
+! ── FIREWALL HANDOFF: one transit VLAN per HA cluster, both units in it ──────
+vlan ${g.vlan}
+   name FW-TRANSIT-${g.cluster + 1}
+interface Vlan${g.vlan}
+   description FW-TRANSIT to ${g.fws.map(f => f.hostname).join(' / ')}
+   ip address ${g.ip}/${FW_HANDOFF_PREFIX}
+!
+ip route 0.0.0.0/0 ${g.fwIp}
+!`).join('')}${fwLinks.map(x => `
+interface ${x.name}
+   description FW-HANDOFF: ${x.fw.hostname}
+   switchport mode access
+   switchport access vlan ${x.vlan}
+   spanning-tree portfast
+!`).join('')}
+router ospf 1
+   router-id ${lo}
+   network ${lo}/32 area 0.0.0.0
+${links.map(l => `   network ${l.net}/31 area 0.0.0.0`).join('\n')}${icl ? `
+   network ${CORE_ICL.net}/31 area 0.0.0.0` : ''}${segs.map(g => `
+   passive-interface Vlan${g.vlan}
+   network ${g.net}/${FW_HANDOFF_PREFIX} area 0.0.0.0`).join('')}
+   max-lsa 12000${segs.length ? `
+   default-information originate` : ''}
+!
+lldp run
+`
+}
+
+/** AOS-CX OSPF settings of a routed point-to-point campus link. */
+const ARUBA_P2P_OSPF = `    ip ospf 1 area 0.0.0.0
+    ip ospf network point-to-point
+    ip ospf authentication message-digest
+    ip ospf message-digest-key 1 md5 plaintext <CHANGE-ME-ospf-md5-key>`
+
+function arubaCoreConfig(dev: BOMDevice, { lo, links, icl, iclPorts, segs, fwLinks }: CoreCtx): string {
+  return `${coreBanner(dev, 'ArubaOS-CX 10.x', icl?.peer)}
+
+${arubaMgmtBlock(dev.hostname)}
+spanning-tree
+!
+router ospf 1
+    router-id ${lo}
+    area 0.0.0.0${segs.length ? `
+    default-information originate` : ''}
+!
+interface loopback 0
+    ip address ${lo}/32
+    ip ospf 1 area 0.0.0.0
+!
+! ── DISTRIBUTION LINKS (routed /31, OSPF point-to-point) ─────────────────────
+${links.map(l => `interface ${l.name}
+    no shutdown
+    description TO-DISTRIBUTION: ${l.peer.hostname} ${l.peerName}
+    routing
+    ip address ${l.localIp}/31
+${ARUBA_P2P_OSPF}
+!`).join('\n')}${icl ? `
+! ── CORE INTERCONNECT to ${icl.peer.hostname} ────────────────────────────────
+vlan ${CORE_ICL.vlan}
+    name ${CORE_ICL.name}
+interface lag 1
+    no shutdown
+    description CORE-INTERCONNECT to ${icl.peer.hostname}
+    no routing
+    vlan trunk native 1
+    vlan trunk allowed ${CORE_ICL.vlan}
+    lacp mode active
+${iclPorts.map(p => `interface ${p}
+    no shutdown
+    description CORE-INTERCONNECT member to ${icl.peer.hostname}
+    lag 1`).join('\n')}
+interface vlan ${CORE_ICL.vlan}
+    description ${CORE_ICL.name}
+    ip address ${icl.localIp}/31
+${ARUBA_P2P_OSPF}
+!` : ''}${segs.map(g => `
+! ── FIREWALL HANDOFF: one transit VLAN per HA cluster, both units in it ──────
+vlan ${g.vlan}
+    name FW-TRANSIT-${g.cluster + 1}
+interface vlan ${g.vlan}
+    description FW-TRANSIT to ${g.fws.map(f => f.hostname).join(' / ')}
+    ip address ${g.ip}/${FW_HANDOFF_PREFIX}
+    ip ospf 1 area 0.0.0.0
+    ip ospf passive
+!
+ip route 0.0.0.0/0 ${g.fwIp}
+!`).join('')}${fwLinks.map(x => `
+interface ${x.name}
+    no shutdown
+    description FW-HANDOFF: ${x.fw.hostname}
+    no routing
+    vlan access ${x.vlan}
+!`).join('')}
+`
+}
+
+/** EXOS: one untagged VLAN per routed link. */
+function exosP2p(vlan: string, port: string, ip: string, desc: string): string {
+  return `create vlan ${vlan}
+configure vlan Default delete ports ${port}
+configure vlan ${vlan} add ports ${port} untagged
+configure vlan ${vlan} ipaddress ${ip} 255.255.255.254
+enable ipforwarding vlan ${vlan}
+configure ports ${port} description-string "${desc}"`
+}
+function exosP2pOspf(vlan: string): string {
+  return `configure ospf add vlan ${vlan} area 0.0.0.0 link-type point-to-point
+configure ospf vlan ${vlan} authentication md5 1 <CHANGE-ME-ospf-md5-key>`
+}
+
+function extremeCoreConfig(dev: BOMDevice, { lo, links, icl, iclPorts, segs, fwLinks }: CoreCtx): string {
+  return `${coreBanner(dev, 'Extreme Switch Engine (EXOS) 32.x', icl?.peer, '#')}
+
+${exosMgmtBlock(dev)}
+# ── Loopback (router-id) ─────────────────────────────────────────────────────
+create vlan Loopback0
+enable loopback-mode vlan Loopback0
+configure vlan Loopback0 ipaddress ${lo} 255.255.255.255
+#
+# ── Distribution links (routed /31, OSPF point-to-point) ─────────────────────
+${links.map((l, i) => exosP2p(`TO-DIST-${i + 1}`, l.name, l.localIp, `TO-DISTRIBUTION: ${l.peer.hostname}`)).join('\n')}
+${icl ? `#
+# ── Core interconnect to ${icl.peer.hostname} (LACP) ─────────────────────────
+enable sharing ${iclPorts[0]} grouping ${iclPorts.join('-')} algorithm address-based L3 lacp
+create vlan ${CORE_ICL.name} tag ${CORE_ICL.vlan}
+configure vlan ${CORE_ICL.name} add ports ${iclPorts[0]} tagged
+configure vlan ${CORE_ICL.name} ipaddress ${icl.localIp} 255.255.255.254
+enable ipforwarding vlan ${CORE_ICL.name}
+` : ''}${segs.length ? `#
+# ── Firewall handoff: one transit VLAN per HA cluster, both units in it ──────
+${segs.map(g => `create vlan FW-TRANSIT-${g.cluster + 1} tag ${g.vlan}
+configure vlan Default delete ports ${g.ports.join(',')}
+configure vlan FW-TRANSIT-${g.cluster + 1} add ports ${g.ports.join(',')} untagged
+configure vlan FW-TRANSIT-${g.cluster + 1} ipaddress ${g.ip} ${FW_HANDOFF_MASK}
+enable ipforwarding vlan FW-TRANSIT-${g.cluster + 1}
+configure iproute add default ${g.fwIp}`).join('\n')}
+${fwLinks.map(x => `configure ports ${x.name} description-string "FW-HANDOFF: ${x.fw.hostname}"`).join('\n')}
+` : ''}#
+# ── OSPF ─────────────────────────────────────────────────────────────────────
+configure ospf routerid ${lo}
+configure ospf add vlan Loopback0 area 0.0.0.0 passive
+${links.map((_, i) => exosP2pOspf(`TO-DIST-${i + 1}`)).join('\n')}${icl ? `
+${exosP2pOspf(CORE_ICL.name)}` : ''}${segs.map(g => `
+configure ospf add vlan FW-TRANSIT-${g.cluster + 1} area 0.0.0.0 passive`).join('')}${segs.length ? `
+enable ospf export static cost 10 type ase-type-2` : ''}
+enable ospf
+`
+}
+
 // ── Fortinet FortiSwitch Campus (distribution / access) ──────────────────────
 
 function fortinetCampusConfig(dev: BOMDevice, idx: number, appTypes: AppType[] = [], allDevices: BOMDevice[] = []): string {
@@ -4218,32 +5049,92 @@ function fortinetCampusConfig(dev: BOMDevice, idx: number, appTypes: AppType[] =
   const { data, voice } = CAMPUS_VLANS
   const { mgmt } = campusBlockOf(dev, allDevices)
   const isDist = dev.subLayer === 'distribution'
-  const role = isDist ? 'Campus Distribution (FortiSwitch)' : 'Campus Access (FortiSwitch)'
+  const isCore = dev.subLayer === 'core'
+  const role = isCore ? 'Campus Core (FortiSwitch)' : isDist ? 'Campus Distribution (FortiSwitch)' : 'Campus Access (FortiSwitch)'
   const hasVoice = appTypes.includes('voice')
   // AN7: SVIs used to be 10.<10+idx>.x — every switch in its own /16, so the
   // two distribution switches shared no subnet and VRRP could never form, and
   // access switches pointed their default at an address nothing owned.
   const vrrpPrio = haPairInfo(dev, idx, allDevices).isPrimary ? 200 : 100
-  const allowed = [data.id, ...(hasVoice ? [voice.id] : []), mgmt.id].join(',')
+  const hasAp = campusAps(allDevices).length > 0
+  const allowed = [data.id, ...(hasVoice ? [voice.id] : []), ...(hasAp ? [WLAN_VLANS.ap.id] : []), mgmt.id].join(',')
+  const relay = `
+        set dhcp-relay-service enable
+        set dhcp-relay-ip "<CHANGE-ME-dhcp-server-ip>"`
   // First uplink port — FortiSwitch uplinks follow the access ports (a
   // T1024E is 24 + 4: its first uplink is port25, not the port49 hardcoded
   // before).
   const upPort = `port${(dev.ports || 48) + 1}`
   // AN8: firewall handoff (Cisco parity). FortiSwitch routes on SVIs, so each
   // handoff is a dedicated transit VLAN carried untagged on its port.
-  const fwLinks = isDist ? fwHandoffPlan(dev, allDevices, 'distribution') : []
+  const fwLinks = isCore ? fwHandoffPlan(dev, allDevices, 'core') : isDist ? fwHandoffPlan(dev, allDevices, 'distribution') : []
+  // AQ14: FortiSwitch routes on SVIs, so each core↔distribution /31 is a VLAN
+  // of its own, untagged on that link's port.
+  const coreLinks = isCore || isDist ? campusCoreLinks(dev, allDevices) : []
+  const icl = isCore ? coreInterconnect(dev, allDevices) : undefined
   // AN12: the OSPF router-id was set but no interface carried it, so the
   // router-id was unreachable and the switch had no stable address for
   // management services or troubleshooting. It now lives on a real loopback.
-  const lo0ip = roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
+  const lo0ip = isCore ? campusCoreLoopback(idx) : roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
+  const p2p = [
+    ...coreLinks.map((l, i) => ({ svi: `p2p${i + 1}`, vlan: l.vlan, ip: l.localIp, net: l.net, port: l.name, desc: `${isCore ? 'TO-DISTRIBUTION' : `UPLINK-TO-CORE-${i + 1}`}: ${l.peer.hostname}` })),
+    ...(icl ? [{ svi: 'core-icl', vlan: CORE_ICL.vlan, ip: icl.localIp, net: CORE_ICL.net, port: 'core-icl', desc: `${CORE_ICL.name} to ${icl.peer.hostname}` }] : []),
+  ]
+  const p2pBlock = p2p.length ? `# ── ${isCore ? 'DISTRIBUTION LINKS + CORE INTERCONNECT' : 'UPLINKS TO CORE'} (routed /31s, AQ14) ──────────
+${icl ? `config switch trunk
+    edit "core-icl"
+        set mode lacp-active
+        set members ${peerLinkPorts(dev).map(x => `"${x}"`).join(' ')}
+    next
+end
+` : ''}config switch vlan${p2p.map(x => `
+    edit ${x.vlan}
+        set description "${x.desc}"
+    next`).join('')}
+end
+config system interface${p2p.map(x => `
+    edit "${x.svi}"
+        set vdom "root"
+        set ip ${x.ip} 255.255.255.254
+        set allowaccess ping
+        set vlanid ${x.vlan}
+        set interface "internal"
+    next`).join('')}
+end
+config switch interface${p2p.map(x => `
+    edit "${x.port}"
+        set description "${x.desc}"
+        set native-vlan ${x.vlan}
+        set stp-state disabled
+    next`).join('')}
+end
+` : ''
+  const ospfIfs = (p2p.length ? p2p.map(x => ({ name: x.svi, intf: x.svi, auth: true })) : [{ name: 'core-uplink', intf: upPort, auth: false }])
+    .map(x => `
+        edit "${x.name}"
+            set interface "${x.intf}"
+            set network-type point-to-point
+            set dead-interval 12
+            set hello-interval 3
+            set bfd enable${x.auth ? `
+            set authentication md5
+            config md5-keys
+                edit 1
+                    set key-string <CHANGE-ME-ospf-md5-key>
+                next
+            end` : ''}
+        next`).join('')
 
   // VLAN database — Data + Mgmt always; Voice when the voice app type is set.
-  const vlanDb = `config switch vlan
+  const vlanDb = isCore ? '# Services VLANs only — no user VLAN reaches the core.' : `config switch vlan
     edit ${data.id}
         set description "${data.name}"
     next${hasVoice ? `
     edit ${voice.id}
         set description "${voice.name}"
+    next` : ''}${hasAp ? `
+    edit ${WLAN_VLANS.ap.id}
+        set description "${WLAN_VLANS.ap.name}"
     next` : ''}
     edit ${mgmt.id}
         set description "${mgmt.name}"
@@ -4252,20 +5143,11 @@ end`
 
   // Distribution gets L3 SVIs with VRRP first-hop redundancy + OSPF uplinks;
   // access is pure L2 with FortiLink trunk uplinks to the distribution pair.
-  const l3Block = isDist
-    ? `# ── L3 SVIs + VRRP (first-hop redundancy) ───────────────────────────────────
-config system interface
-    edit "loopback0"
-        set vdom "root"
-        set type loopback
-        set ip ${lo0ip} 255.255.255.255
-        set allowaccess ping
-    next
-    edit "vlan${data.id}"
+  const distSvis = `    edit "vlan${data.id}"
         set vdom "root"
         set ip <CHANGE-ME-vlan${data.id}-ip> <CHANGE-ME-vlan${data.id}-mask>
         set allowaccess ping
-        set vlanid ${data.id}
+        set vlanid ${data.id}${relay}
         set interface "internal"
         config vrrp
             edit ${data.id}
@@ -4280,11 +5162,25 @@ config system interface
         set vdom "root"
         set ip <CHANGE-ME-vlan${voice.id}-ip> <CHANGE-ME-vlan${voice.id}-mask>
         set allowaccess ping
-        set vlanid ${voice.id}
+        set vlanid ${voice.id}${relay}
         set interface "internal"
         config vrrp
             edit ${voice.id}
                 set vrip <CHANGE-ME-vlan${voice.id}-vip>
+                set priority ${vrrpPrio}
+                set preempt enable
+            next
+        end
+    next` : ''}${hasAp ? `
+    edit "vlan${WLAN_VLANS.ap.id}"
+        set vdom "root"
+        set ip <CHANGE-ME-vlan${WLAN_VLANS.ap.id}-ip> <CHANGE-ME-vlan${WLAN_VLANS.ap.id}-mask>
+        set allowaccess ping
+        set vlanid ${WLAN_VLANS.ap.id}${relay}
+        set interface "internal"
+        config vrrp
+            edit ${WLAN_VLANS.ap.id}
+                set vrip <CHANGE-ME-vlan${WLAN_VLANS.ap.id}-vip>
                 set priority ${vrrpPrio}
                 set preempt enable
             next
@@ -4304,7 +5200,17 @@ config system interface
             next
         end
     next
-end
+`
+  const l3Block = isDist || isCore
+    ? `${p2pBlock}# ── L3 SVIs + VRRP (first-hop redundancy) ───────────────────────────────────
+config system interface
+    edit "loopback0"
+        set vdom "root"
+        set type loopback
+        set ip ${lo0ip} 255.255.255.255
+        set allowaccess ping
+    next
+${isCore ? '' : distSvis}end
 
 # ── OSPF underlay to campus core ────────────────────────────────────────────
 config router ospf
@@ -4313,25 +5219,24 @@ config router ospf
         edit 0.0.0.0
         next
     end
-    config ospf-interface
-        edit "core-uplink"
-            set interface "${upPort}"
-            set network-type point-to-point
-            set dead-interval 12
-            set hello-interval 3
-            set bfd enable
-        next
+    config ospf-interface${ospfIfs}
     end
-    config network
+    config network${isCore ? '' : `
         edit 1
             set prefix ${mgmt.net} 255.255.255.0
-        next
+        next`}${p2p.map((x, i) => `
+        edit ${20 + i}
+            set prefix ${x.net} 255.255.255.254
+        next`).join('')}
         edit 9
             set prefix ${lo0ip} 255.255.255.255
-        next
+        next${isCore ? '' : `
         edit 2
             set prefix <CHANGE-ME-vlan${data.id}-network> <CHANGE-ME-vlan${data.id}-mask>
-        next${fwHandoffSegments(fwLinks).map((g, gi) => `
+        next${[...(hasVoice ? [voice.id] : []), ...(hasAp ? [WLAN_VLANS.ap.id] : [])].map(v => `
+        edit ${100 + v}
+            set prefix <CHANGE-ME-vlan${v}-network> <CHANGE-ME-vlan${v}-mask>
+        next`).join('')}`}${fwHandoffSegments(fwLinks).map((g, gi) => `
         edit ${3 + gi}
             set prefix ${g.net} ${FW_HANDOFF_MASK}
         next`).join('')}
@@ -4390,7 +5295,7 @@ config router static
 end`
 
   // Access edge ports: PoE + port-security; voice VLAN tagging when enabled.
-  const edgePorts = isDist
+  const edgePorts = isCore ? '# Core ports are configured above: no access or trunk edge.' : isDist
     ? `# ── Downlink trunks to access switches (FortiLink) ──────────────────────────
 # AP3: every access-facing port; FortiSwitchOS has no interface range, so
 # each is listed (only port1 was configured before).
@@ -4403,7 +5308,7 @@ config switch interface${Array.from({ length: campusDownlinkMax(dev, allDevices)
     next`).join('')}
 end`
     : `# ── Access edge ports — 802.1X + PoE+ + port-security ────────────────────────
-config switch interface${Array.from({ length: dev.ports || 48 }, (_, i) => `
+config switch interface${Array.from({ length: accessUserMax(dev, allDevices) }, (_, i) => `
     edit "port${i + 1}"
         set native-vlan ${data.id}${hasVoice ? `
         set voice-vlan ${voice.id}` : ''}
@@ -4413,6 +5318,15 @@ config switch interface${Array.from({ length: dev.ports || 48 }, (_, i) => `
         set poe-status enable
         set poe-max-power 30000
         set security-mode 802.1X
+    next`).join('')}${accessApPorts(dev, allDevices).map(x => `
+    edit "${x.name}"
+        set description "AP: ${x.ap.hostname}"
+        set native-vlan ${WLAN_VLANS.ap.id}
+        set stp-state enabled
+        set edge-port enabled
+        set stp-bpdu-guard enabled
+        set poe-status enable
+        set security-mode mac-based
     next`).join('')}
 end
 
@@ -5150,7 +6064,9 @@ function arubaCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
   const { data, voice } = CAMPUS_VLANS
   const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
-  const allowed = [data.id, ...(hasVoice ? [voice.id] : []), mgmt.id].join(',')
+  const hasAp = campusAps(allDevices).length > 0
+  const aps = accessApPorts(dev, allDevices)
+  const allowed = [data.id, ...(hasVoice ? [voice.id] : []), ...(hasAp ? [WLAN_VLANS.ap.id] : []), mgmt.id].join(',')
   const isDist = dev.subLayer === 'distribution'
   const { isPrimary, peerHostname } = haPairInfo(dev, idx, allDevices)
   const lo0 = roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
@@ -5160,6 +6076,8 @@ function arubaCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
     name ${data.name}
 ${hasVoice ? `vlan ${voice.id}
     name ${voice.name}
+` : ''}${hasAp ? `vlan ${WLAN_VLANS.ap.id}
+    name ${WLAN_VLANS.ap.name}
 ` : ''}vlan ${mgmt.id}
     name ${mgmt.name}
 !`
@@ -5172,7 +6090,7 @@ ${hasVoice ? `vlan ${voice.id}
     // ADDRESS_PLAN. Site user subnets are the customer's to assign.
     const svi = (v: number, ip: string, vip: string) => `interface vlan ${v}
     ip address ${ip}
-    ip ospf 1 area 0.0.0.0
+${v === mgmt.id ? '' : '    ip helper-address <CHANGE-ME-dhcp-server-ip>\n'}    ip ospf 1 area 0.0.0.0
     ip ospf passive
     vrrp ${v} address-family ipv4
         address ${vip} primary
@@ -5218,8 +6136,16 @@ interface ${x.name}
 ip route 0.0.0.0/0 ${g.fwIp}`).join('')}${fwLinks.length ? '\n!' : ''}
 ${svi(data.id, `<CHANGE-ME-vlan${data.id}-ip>/<CHANGE-ME-vlan${data.id}-prefixlen>`, `<CHANGE-ME-vlan${data.id}-vip>`)}
 ${hasVoice ? `${svi(voice.id, `<CHANGE-ME-vlan${voice.id}-ip>/<CHANGE-ME-vlan${voice.id}-prefixlen>`, `<CHANGE-ME-vlan${voice.id}-vip>`)}
+` : ''}${hasAp ? `${svi(WLAN_VLANS.ap.id, `<CHANGE-ME-vlan${WLAN_VLANS.ap.id}-ip>/<CHANGE-ME-vlan${WLAN_VLANS.ap.id}-prefixlen>`, `<CHANGE-ME-vlan${WLAN_VLANS.ap.id}-vip>`)}
 ` : ''}${svi(mgmt.id, `${mgmtIp}/24`, mgmt.vip)}
-interface 1/1/1-1/1/${downMax}
+${campusCoreLinks(dev, allDevices).map((l, i) => `interface ${l.name}
+    no shutdown
+    description UPLINK-TO-CORE-${i + 1}: ${l.peer.hostname} ${l.peerName}
+    routing
+    ip address ${l.localIp}/31
+${ARUBA_P2P_OSPF}
+!
+`).join('')}interface 1/1/1-1/1/${downMax}
     no shutdown
     description DOWNLINK-TO-ACCESS
     no routing
@@ -5246,7 +6172,7 @@ interface vlan ${mgmt.id}
 !
 ip route 0.0.0.0/0 ${mgmt.vip}
 !
-interface 1/1/1-1/1/${dev.ports || 48}
+interface 1/1/1-1/1/${accessUserMax(dev, allDevices)}
     no shutdown
     no routing
     vlan access ${data.id}${hasVoice ? `
@@ -5254,7 +6180,16 @@ interface 1/1/1-1/1/${dev.ports || 48}
     spanning-tree bpdu-guard
     spanning-tree port-type admin-edge
 !
-! Split uplinks, one to each distribution switch: the pair is not a VSX
+${aps.map(x => `interface ${x.name}
+    no shutdown
+    description AP: ${x.ap.hostname}
+    no routing
+    vlan trunk native ${WLAN_VLANS.ap.id}
+    vlan trunk allowed ${data.id},${WLAN_VLANS.ap.id}
+    spanning-tree bpdu-guard
+    spanning-tree port-type admin-edge
+!
+`).join('')}! Split uplinks, one to each distribution switch: the pair is not a VSX
 ! cluster, so a single LACP bundle across both would suspend a member (Y3).
 interface 1/1/${upStart}
     no shutdown
@@ -5691,6 +6626,9 @@ function extremeCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[
   const { data, voice } = CAMPUS_VLANS
   const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
+  const hasAp = campusAps(allDevices).length > 0
+  const aps = accessApPorts(dev, allDevices)
+  const apV = WLAN_VLANS.ap
   const ports = dev.ports || 48
   const upStart = ports + 1
   const header = `# ═══════════════════════════════════════════════════════════════
@@ -5705,10 +6643,12 @@ ${exosMgmtBlock(dev)}`
   const vlans = `# ── VLANs (campus plan) ──────────────────────────────────────────────────────
 create vlan ${data.name} tag ${data.id}
 ${hasVoice ? `create vlan ${voice.name} tag ${voice.id}
+` : ''}${hasAp ? `create vlan ${apV.name} tag ${apV.id}
 ` : ''}create vlan ${mgmt.name} tag ${mgmt.id}`
   // Carry the plan on a trunk: data (+voice) tagged, management native.
   const trunk = (range: string) => `configure vlan ${data.name} add ports ${range} tagged
 ${hasVoice ? `configure vlan ${voice.name} add ports ${range} tagged
+` : ''}${hasAp ? `configure vlan ${apV.name} add ports ${range} tagged
 ` : ''}configure vlan ${mgmt.name} add ports ${range} untagged`
 
   if (!isDist) {
@@ -5716,9 +6656,12 @@ ${hasVoice ? `configure vlan ${voice.name} add ports ${range} tagged
 ${vlans}
 #
 # ── Edge ports ───────────────────────────────────────────────────────────────
-configure vlan ${data.name} add ports 1-${ports} untagged
-${hasVoice ? `configure vlan ${voice.name} add ports 1-${ports} tagged
-` : ''}enable inline-power
+configure vlan ${data.name} add ports 1-${accessUserMax(dev, allDevices)} untagged
+${hasVoice ? `configure vlan ${voice.name} add ports 1-${accessUserMax(dev, allDevices)} tagged
+` : ''}${aps.map(x => `configure vlan ${apV.name} add ports ${x.name} untagged
+configure vlan ${data.name} add ports ${x.name} tagged
+configure ports ${x.name} description-string "AP: ${x.ap.hostname}"
+`).join('')}enable inline-power
 configure inline-power usage-threshold 85
 enable stpd s0 ports 1-${ports}
 configure stpd s0 ports edge-safeguard enable 1-${ports}
@@ -5741,6 +6684,7 @@ configure iproute add default ${mgmt.vip}
   const [plA, plB] = peerLinkPorts(dev)
   const peerLink = `${plA}-${plB}`
   const coreUp = upStart + 2
+  const coreLinks = campusCoreLinks(dev, allDevices)
   const svi = (name: string, id: number, ip: string, mask: string, vip: string) => `configure vlan ${name} ipaddress ${ip} ${mask}
 enable ipforwarding vlan ${name}
 create vrrp vlan ${name} vrid ${id}
@@ -5760,7 +6704,10 @@ ${trunk(`${upStart}`)}
 # ── SVIs + VRRP (shared subnet with the peer distribution switch) ────────────
 ${svi(data.name, data.id, `<CHANGE-ME-vlan${data.id}-ip>`, `<CHANGE-ME-vlan${data.id}-mask>`, `<CHANGE-ME-vlan${data.id}-vip>`)}
 ${hasVoice ? `${svi(voice.name, voice.id, `<CHANGE-ME-vlan${voice.id}-ip>`, `<CHANGE-ME-vlan${voice.id}-mask>`, `<CHANGE-ME-vlan${voice.id}-vip>`)}
+` : ''}${hasAp ? `${svi(apV.name, apV.id, `<CHANGE-ME-vlan${apV.id}-ip>`, `<CHANGE-ME-vlan${apV.id}-mask>`, `<CHANGE-ME-vlan${apV.id}-vip>`)}
 ` : ''}${svi(mgmt.name, mgmt.id, mgmtIp, '255.255.255.0', mgmt.vip)}
+configure bootprelay add <CHANGE-ME-dhcp-server-ip> vr VR-Default
+${[data.name, ...(hasVoice ? [voice.name] : []), ...(hasAp ? [apV.name] : [])].map(v => `enable bootprelay ipv4 vlan ${v}`).join('\n')}
 #
 # ── Loopback (router-id) ─────────────────────────────────────────────────────
 create vlan Loopback0
@@ -5768,10 +6715,10 @@ enable loopback-mode vlan Loopback0
 configure vlan Loopback0 ipaddress ${lo0ip} 255.255.255.255
 #
 # ── Routed uplink to the campus core ─────────────────────────────────────────
-create vlan UPLINK-CORE
+${coreLinks.length ? coreLinks.map((l, i) => exosP2p(`UPLINK-CORE-${i + 1}`, l.name, l.localIp, `UPLINK-TO-CORE-${i + 1}: ${l.peer.hostname}`)).join('\n') : `create vlan UPLINK-CORE
 configure vlan UPLINK-CORE add ports ${coreUp} untagged
 configure vlan UPLINK-CORE ipaddress <CHANGE-ME-core-uplink-ip> <CHANGE-ME-core-uplink-mask>
-enable ipforwarding vlan UPLINK-CORE
+enable ipforwarding vlan UPLINK-CORE`}
 ${fwLinks.length ? `#
 # ── FIREWALL HANDOFF (AN10: one transit VLAN per HA cluster — both units'
 #    ports in it; the firewall holds the floating .2) ──────────────────────
@@ -5787,8 +6734,9 @@ configure ospf routerid ${lo0ip}
 configure ospf add vlan Loopback0 area 0.0.0.0 passive
 configure ospf add vlan ${data.name} area 0.0.0.0 passive
 ${hasVoice ? `configure ospf add vlan ${voice.name} area 0.0.0.0 passive
+` : ''}${hasAp ? `configure ospf add vlan ${apV.name} area 0.0.0.0 passive
 ` : ''}configure ospf add vlan ${mgmt.name} area 0.0.0.0 passive
-configure ospf add vlan UPLINK-CORE area 0.0.0.0 link-type point-to-point
+${coreLinks.length ? coreLinks.map((_, i) => exosP2pOspf(`UPLINK-CORE-${i + 1}`)).join('\n') : 'configure ospf add vlan UPLINK-CORE area 0.0.0.0 link-type point-to-point'}
 ${fwHandoffSegments(fwLinks).map(g => `configure ospf add vlan FW-TRANSIT-${g.cluster + 1} area 0.0.0.0 passive`).join('\n')}${fwLinks.length ? `
 enable ospf export static cost 10 type ase-type-2` : ''}
 enable ospf
@@ -6271,22 +7219,37 @@ function juniperCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[
   const mgmtIp = campusMgmtIp(dev, allDevices, idx)
   idx = roleIndex(dev, allDevices, idx)
   const isDist = dev.subLayer === 'distribution'
-  const role = isDist ? 'Campus Distribution' : 'Campus Access'
+  const isCore = dev.subLayer === 'core'
+  const role = isCore ? 'Campus Core' : isDist ? 'Campus Distribution' : 'Campus Access'
   const { isPrimary } = haPairInfo(dev, idx, allDevices)
   const { data, voice } = CAMPUS_VLANS
   const { mgmt } = campusBlockOf(dev, allDevices)
   const hasVoice = appTypes.includes('voice')
+  const hasAp = campusAps(allDevices).length > 0
+  const aps = accessApPorts(dev, allDevices)
+  const apV = WLAN_VLANS.ap
   // AN7: the router-id used to be 10.254.x — the anycast VTEP / vPC VIP
   // block — and access switches carried one too. Campus router-ids live in
   // 10.255.3.x like every other vendor's; access switches do not route.
-  const lo0ip = roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
-  const trunkMembers = `[ ${data.name}${hasVoice ? ` ${voice.name}` : ''} ${mgmt.name} ]`
+  const lo0ip = isCore ? campusCoreLoopback(idx) : roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
+  const trunkMembers = `[ ${data.name}${hasVoice ? ` ${voice.name}` : ''}${hasAp ? ` ${apV.name}` : ''} ${mgmt.name} ]`
   // AN8: the firewall handoff took the top of the host block on Cisco only;
   // every other campus distribution left the cabled ports unconfigured.
-  const fwLinks = isDist ? fwHandoffPlan(dev, allDevices, 'distribution') : []
+  const fwLinks = isCore ? fwHandoffPlan(dev, allDevices, 'core') : isDist ? fwHandoffPlan(dev, allDevices, 'distribution') : []
+  // AQ14: routed /31s between the core and the distribution switches.
+  const coreLinks = isCore || isDist ? campusCoreLinks(dev, allDevices) : []
+  const icl = isCore ? coreInterconnect(dev, allDevices) : undefined
+  const iclPorts = icl ? peerLinkPorts(dev) : []
+  const ospfP2p = (i: string) => `set protocols ospf area 0.0.0.0 interface ${i} interface-type p2p
+set protocols ospf area 0.0.0.0 interface ${i} authentication md5 1 key "<CHANGE-ME-ospf-md5-key>"`
+  const coreLinkBlock = coreLinks.map((l, i) => `set interfaces ${l.name} description "${isCore ? 'TO-DISTRIBUTION' : `UPLINK-TO-CORE-${i + 1}`}: ${l.peer.hostname} ${l.peerName}"
+set interfaces ${l.name} unit 0 family inet address ${l.localIp}/31
+${ospfP2p(`${l.name}.0`)}`).join('\n')
   const downlinkLast = Math.max(1, (dev.ports || 48) - fwLinks.length) - 1
-  const vlanBlock = `set vlans ${data.name} vlan-id ${data.id}
+  const vlanBlock = isCore ? (icl ? `set vlans ${CORE_ICL.name} vlan-id ${CORE_ICL.vlan}
+set vlans ${CORE_ICL.name} l3-interface irb.${CORE_ICL.vlan}` : '# none') : `set vlans ${data.name} vlan-id ${data.id}
 ${hasVoice ? `set vlans ${voice.name} vlan-id ${voice.id}
+` : ''}${hasAp ? `set vlans ${apV.name} vlan-id ${apV.id}
 ` : ''}set vlans ${mgmt.name} vlan-id ${mgmt.id}
 set vlans ${mgmt.name} l3-interface irb.${mgmt.id}`
   const prio = isPrimary ? 110 : 100
@@ -6297,26 +7260,7 @@ set vlans ${mgmt.name} l3-interface irb.${mgmt.id}`
 set interfaces irb unit ${v.id} description "${v.name}"
 set interfaces irb unit ${v.id} family inet address <CHANGE-ME-vlan${v.id}-ip>/<CHANGE-ME-vlan${v.id}-prefixlen> vrrp-group ${v.id} virtual-address <CHANGE-ME-vlan${v.id}-vip> priority ${prio} preempt`
 
-  const routingBlock = isDist
-    ? `# ── SVIs + VRRP (shared subnet with the peer distribution switch) ──────────
-${irb(data)}
-${hasVoice ? `${irb(voice)}
-` : ''}set interfaces irb unit ${mgmt.id} description "${mgmt.name}"
-set interfaces irb unit ${mgmt.id} family inet address ${mgmtIp}/24 vrrp-group ${mgmt.id} virtual-address ${mgmt.vip} priority ${prio} preempt
-!
-# ── OSPF UNDERLAY ────────────────────────────────────────────────────────
-set protocols ospf area 0.0.0.0 interface lo0.0 passive
-set protocols ospf area 0.0.0.0 interface irb.${data.id} passive
-${hasVoice ? `set protocols ospf area 0.0.0.0 interface irb.${voice.id} passive
-` : ''}set protocols ospf area 0.0.0.0 interface irb.${mgmt.id} passive
-set protocols ospf area 0.0.0.0 interface et-0/0/48.0 interface-type p2p
-set protocols ospf area 0.0.0.0 interface et-0/0/49.0 interface-type p2p
-!
-# ── DOWNLINK TRUNKS TO ACCESS ────────────────────────────────────────────
-set interfaces interface-range DOWNLINKS member-range xe-0/0/0 to xe-0/0/${downlinkLast}
-set interfaces interface-range DOWNLINKS unit 0 family ethernet-switching interface-mode trunk
-set interfaces interface-range DOWNLINKS unit 0 family ethernet-switching vlan members ${trunkMembers}
-set interfaces interface-range DOWNLINKS native-vlan-id ${mgmt.id}${fwLinks.length ? `
+  const fwBlock = fwLinks.length ? `
 !
 # ── FIREWALL HANDOFF (AN10: one transit VLAN per HA cluster — both units in
 #    it, routed on an IRB; the firewall holds the floating .2) ─────────────
@@ -6331,18 +7275,65 @@ set interfaces ${x.name} unit 0 family ethernet-switching vlan members FW-TRANSI
 set policy-options policy-statement ORIGINATE-DEFAULT term 1 from protocol static
 set policy-options policy-statement ORIGINATE-DEFAULT term 1 from route-filter 0.0.0.0/0 exact
 set policy-options policy-statement ORIGINATE-DEFAULT term 1 then accept
-set protocols ospf export ORIGINATE-DEFAULT` : ''}`
+set protocols ospf export ORIGINATE-DEFAULT` : ''
+
+  const routingBlock = isCore
+    ? `# ── DISTRIBUTION LINKS (routed /31, OSPF point-to-point) ─────────────────
+set routing-options router-id ${lo0ip}
+set protocols ospf area 0.0.0.0 interface lo0.0 passive
+${coreLinkBlock}${icl ? `
+!
+# ── CORE INTERCONNECT to ${icl.peer.hostname} (LACP trunk) ────────────────
+set chassis aggregated-devices ethernet device-count 1
+${iclPorts.map(p => `set interfaces ${p} ether-options 802.3ad ae0`).join('\n')}
+set interfaces ae0 description "CORE-INTERCONNECT to ${icl.peer.hostname}"
+set interfaces ae0 aggregated-ether-options lacp active
+set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
+set interfaces ae0 unit 0 family ethernet-switching vlan members ${CORE_ICL.name}
+set interfaces irb unit ${CORE_ICL.vlan} description "${CORE_ICL.name}"
+set interfaces irb unit ${CORE_ICL.vlan} family inet address ${icl.localIp}/31
+${ospfP2p(`irb.${CORE_ICL.vlan}`)}` : ''}${fwBlock}`
+    : isDist
+    ? `# ── SVIs + VRRP (shared subnet with the peer distribution switch) ──────────
+${irb(data)}
+${hasVoice ? `${irb(voice)}
+` : ''}${hasAp ? `${irb(apV)}
+` : ''}set interfaces irb unit ${mgmt.id} description "${mgmt.name}"
+set interfaces irb unit ${mgmt.id} family inet address ${mgmtIp}/24 vrrp-group ${mgmt.id} virtual-address ${mgmt.vip} priority ${prio} preempt
+set forwarding-options dhcp-relay server-group DHCP <CHANGE-ME-dhcp-server-ip>
+set forwarding-options dhcp-relay active-server-group DHCP
+${[data.id, ...(hasVoice ? [voice.id] : []), ...(hasAp ? [apV.id] : [])].map(v => `set forwarding-options dhcp-relay group CAMPUS interface irb.${v}`).join('\n')}
+!
+# ── OSPF UNDERLAY ────────────────────────────────────────────────────────
+set protocols ospf area 0.0.0.0 interface lo0.0 passive
+set routing-options router-id ${lo0ip}
+set protocols ospf area 0.0.0.0 interface irb.${data.id} passive
+${hasVoice ? `set protocols ospf area 0.0.0.0 interface irb.${voice.id} passive
+` : ''}${hasAp ? `set protocols ospf area 0.0.0.0 interface irb.${apV.id} passive
+` : ''}set protocols ospf area 0.0.0.0 interface irb.${mgmt.id} passive
+${coreLinks.length ? coreLinkBlock : `set protocols ospf area 0.0.0.0 interface et-0/0/48.0 interface-type p2p
+set protocols ospf area 0.0.0.0 interface et-0/0/49.0 interface-type p2p`}
+!
+# ── DOWNLINK TRUNKS TO ACCESS ────────────────────────────────────────────
+set interfaces interface-range DOWNLINKS member-range xe-0/0/0 to xe-0/0/${downlinkLast}
+set interfaces interface-range DOWNLINKS unit 0 family ethernet-switching interface-mode trunk
+set interfaces interface-range DOWNLINKS unit 0 family ethernet-switching vlan members ${trunkMembers}
+set interfaces interface-range DOWNLINKS native-vlan-id ${mgmt.id}${fwBlock}`
     : `# ── ACCESS LAYER (no routing, trunks to both distribution switches) ────
 set interfaces irb unit ${mgmt.id} description "${mgmt.name}"
 set interfaces irb unit ${mgmt.id} family inet address ${mgmtIp}/24
 set routing-options static route 0.0.0.0/0 next-hop ${mgmt.vip}
 !
-set interfaces interface-range EDGE member-range ge-0/0/0 to ge-0/0/${(dev.ports || 48) - 1}
+set interfaces interface-range EDGE member-range ge-0/0/0 to ge-0/0/${accessUserMax(dev, allDevices) - 1}
 set interfaces interface-range EDGE unit 0 family ethernet-switching interface-mode access
 set interfaces interface-range EDGE unit 0 family ethernet-switching vlan members ${data.name}
 ${hasVoice ? `set switch-options voip interface access-ports vlan ${voice.name}
 ` : ''}!
-${campusAccessUplinks(dev).map((u, i) => `set interfaces ${u} description "UPLINK-${i + 1} to ${campusUplinkPeers(dev, allDevices)[i] ?? 'distribution'}"
+${aps.map(x => `set interfaces ${x.name} description "AP: ${x.ap.hostname}"
+set interfaces ${x.name} native-vlan-id ${apV.id}
+set interfaces ${x.name} unit 0 family ethernet-switching interface-mode trunk
+set interfaces ${x.name} unit 0 family ethernet-switching vlan members [ ${apV.name} ${data.name} ]
+`).join('')}${campusAccessUplinks(dev).map((u, i) => `set interfaces ${u} description "UPLINK-${i + 1} to ${campusUplinkPeers(dev, allDevices)[i] ?? 'distribution'}"
 set interfaces ${u} unit 0 family ethernet-switching interface-mode trunk
 set interfaces ${u} unit 0 family ethernet-switching vlan members ${trunkMembers}
 set interfaces ${u} native-vlan-id ${mgmt.id}`).join('\n')}`
@@ -6380,7 +7371,7 @@ set interfaces fxp0 unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
 set system management-instance
 set routing-instances mgmt_junos routing-options static route 0.0.0.0/0 next-hop <CHANGE-ME-oob-gateway>
 !
-${isDist ? `# ── LOOPBACK ────────────────────────────────────────────────────────────
+${isDist || isCore ? `# ── LOOPBACK ────────────────────────────────────────────────────────────
 set interfaces lo0 unit 0 description "ROUTER-ID"
 set interfaces lo0 unit 0 family inet address ${lo0ip}/32
 !
@@ -6658,16 +7649,21 @@ function aristaCampusConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[]
   const hasVoice = appTypes.includes('voice')
   // AN7: was 10.254.x (the VTEP / vPC VIP block), on access switches too.
   const lo0ip = roleIp('10.255.3.1', RoleSlot.CampusLoopback, idx)
-  const allowed = [data.id, ...(hasVoice ? [voice.id] : []), mgmt.id].join(',')
+  const hasAp = campusAps(allDevices).length > 0
+  const aps = accessApPorts(dev, allDevices)
+  const allowed = [data.id, ...(hasVoice ? [voice.id] : []), ...(hasAp ? [WLAN_VLANS.ap.id] : []), mgmt.id].join(',')
   // AN8: firewall handoff on the top of the host block (Cisco parity). The
   // downlink range also used to be a fixed Ethernet1-46 on a 24-port box.
   const fwLinks = isDist ? fwHandoffPlan(dev, allDevices, 'distribution') : []
   const downlinkMax = Math.max(1, (dev.ports || 48) - fwLinks.length)
+  const coreLinks = isDist ? campusCoreLinks(dev, allDevices) : []
 
   const vlanBlock = `vlan ${data.id}
    name ${data.name}
 ${hasVoice ? `vlan ${voice.id}
    name ${voice.name}
+` : ''}${hasAp ? `vlan ${WLAN_VLANS.ap.id}
+   name ${WLAN_VLANS.ap.name}
 ` : ''}vlan ${mgmt.id}
    name ${mgmt.name}`
 
@@ -6678,11 +7674,14 @@ ${hasVoice ? `vlan ${voice.id}
    description ${v.name}
    ip address <CHANGE-ME-vlan${v.id}-ip>/<CHANGE-ME-vlan${v.id}-prefixlen>
    ip virtual-router address <CHANGE-ME-vlan${v.id}-vip>
+   ip helper-address <CHANGE-ME-dhcp-server-ip>
 !`
+  const userVlans = [...(hasVoice ? [voice.id] : []), ...(hasAp ? [WLAN_VLANS.ap.id] : [])]
   const routingBlock = isDist
     ? `!
 ${svi(data)}
 ${hasVoice ? `${svi(voice)}
+` : ''}${hasAp ? `${svi(WLAN_VLANS.ap)}
 ` : ''}interface Vlan${mgmt.id}
    description ${mgmt.name}
    ip address ${mgmtIp}/24
@@ -6698,7 +7697,15 @@ interface ${aristaIf(dev, 1)}-${downlinkMax}
    switchport trunk native vlan ${mgmt.id}
    switchport trunk allowed vlan ${allowed}
 !
-${fwHandoffSegments(fwLinks).map(g => `! FIREWALL HANDOFF (AN10): one transit VLAN per HA cluster — both units in it.
+${coreLinks.map((l, i) => `interface ${l.name}
+   description UPLINK-TO-CORE-${i + 1}: ${l.peer.hostname} ${l.peerName}
+   no switchport
+   ip address ${l.localIp}/31
+   ip ospf network point-to-point
+   ip ospf authentication message-digest
+   ip ospf message-digest-key 1 md5 <CHANGE-ME-ospf-md5-key>
+!
+`).join('')}${fwHandoffSegments(fwLinks).map(g => `! FIREWALL HANDOFF (AN10): one transit VLAN per HA cluster — both units in it.
 vlan ${g.vlan}
    name FW-TRANSIT-${g.cluster + 1}
 interface Vlan${g.vlan}
@@ -6715,13 +7722,16 @@ ${fwHandoffSegments(fwLinks).map(g => `ip route 0.0.0.0/0 ${g.fwIp}`).join('\n')
 !
 ` : ''}router ospf 1
    router-id ${lo0ip}
-   passive-interface Vlan${data.id}${fwHandoffSegments(fwLinks).map(g => `
+   passive-interface Vlan${data.id}${userVlans.map(v => `
+   passive-interface Vlan${v}`).join('')}${fwHandoffSegments(fwLinks).map(g => `
    passive-interface Vlan${g.vlan}
    network ${g.net}/${FW_HANDOFF_PREFIX} area 0.0.0.0`).join('')}${fwLinks.length ? `
    default-information originate` : ''}
-   network ${lo0ip}/32 area 0.0.0.0
+   network ${lo0ip}/32 area 0.0.0.0${coreLinks.map(l => `
+   network ${l.net}/31 area 0.0.0.0`).join('')}
    network ${mgmt.subnet} area 0.0.0.0
-   network <CHANGE-ME-vlan${data.id}-network>/<CHANGE-ME-vlan${data.id}-prefixlen> area 0.0.0.0
+   network <CHANGE-ME-vlan${data.id}-network>/<CHANGE-ME-vlan${data.id}-prefixlen> area 0.0.0.0${userVlans.map(v => `
+   network <CHANGE-ME-vlan${v}-network>/<CHANGE-ME-vlan${v}-prefixlen> area 0.0.0.0`).join('')}
    max-lsa 12000`
     : `!
 interface Vlan${mgmt.id}
@@ -6730,13 +7740,21 @@ interface Vlan${mgmt.id}
 !
 ip route 0.0.0.0/0 ${mgmt.vip}
 !
-interface ${aristaIf(dev, 1)}-${dev.ports || 48}
+interface ${aristaIf(dev, 1)}-${accessUserMax(dev, allDevices)}
    switchport access vlan ${data.id}
 ${hasVoice ? `   switchport phone vlan ${voice.id}
 ` : ''}   spanning-tree portfast
    spanning-tree bpduguard enable
 !
-interface ${campusAccessUplinks(dev)[0]}
+${aps.map(x => `interface ${x.name}
+   description AP: ${x.ap.hostname}
+   switchport mode trunk
+   switchport trunk native vlan ${WLAN_VLANS.ap.id}
+   switchport trunk allowed vlan ${data.id},${WLAN_VLANS.ap.id}
+   spanning-tree portfast
+   spanning-tree bpduguard enable
+!
+`).join('')}interface ${campusAccessUplinks(dev)[0]}
    description "UPLINK-1 to ${campusUplinkPeers(dev, allDevices)[0]}"
    switchport mode trunk
    switchport trunk native vlan ${mgmt.id}
@@ -8244,7 +9262,7 @@ function oranConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): 
   }
 }
 
-const NON_NETWORK_LAYERS = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit'])
+const NON_NETWORK_LAYERS = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit', 'ap'])
 
 /**
  * Whether a design's fabric carries RDMA and must be lossless (AQ6): the GPU
@@ -8276,6 +9294,10 @@ export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '
   if (v === 'Cisco'     && l === 'wan-edge')                         return iosxeWanConfig(dev, idx, allDevices)
   if (v === 'Cisco'     && l === 'spine')                            return nxosSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures, storage)
   if (v === 'Cisco'     && l === 'leaf')                             return nxosLeafConfig(dev, idx, needsRoce, allDevices, protoFeatures, useCase === 'multisite', appTypes)
+  if (l === 'wlc') return c9800Config(dev, allDevices)
+  if (l === 'core') return v === 'Juniper' ? juniperCampusConfig(dev, idx, allDevices, appTypes)
+    : v === 'Fortinet' ? fortinetCampusConfig(dev, idx, appTypes, allDevices)
+    : ['Cisco', 'Arista', 'HPE Aruba', 'Extreme Networks'].includes(v) ? campusCoreConfig(dev, idx, allDevices) : genericConfig(dev)
   if (v === 'Cisco'     && (l === 'distribution' || l === 'access')) return perBlockPlaceholders(iosxeCampusConfig(dev, idx, appTypes, allDevices), dev, allDevices)
   if (v === 'Arista'    && l === 'spine')                            return aristaSpineConfig(dev, idx, needsRoce, allDevices, protoFeatures, storage)
   if (v === 'Arista'    && l === 'leaf')                             return aristaLeafConfig(dev, idx, needsRoce, allDevices, protoFeatures, useCase === 'multisite', appTypes)

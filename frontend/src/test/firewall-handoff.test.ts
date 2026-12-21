@@ -10,7 +10,7 @@
 import { describe, it, expect } from 'vitest'
 import type { UseCase } from '@/types'
 import { buildDeviceList } from '@/lib/bom'
-import { generateAllConfigs, firewallHandoffs, firewallClusters, firewallTransitPlan } from '@/lib/configgen'
+import { generateAllConfigs, handoffPeers, firewallHandoffs, firewallClusters, firewallTransitPlan } from '@/lib/configgen'
 import { stripComments } from '@/lib/config-text'
 
 function build(useCase: UseCase, vendor: string) {
@@ -50,11 +50,11 @@ describe('firewall handoff — both ends (AN8)', () => {
   })
 
   it.each(['Cisco', 'Arista', 'Juniper', 'Fortinet', 'HPE Aruba', 'Extreme Networks'])(
-    '%s campus: every distribution switch configures a handoff per firewall', vendor => {
+    '%s campus: every switch that faces the firewalls configures a handoff per firewall', vendor => {
       const { devices, configs } = build('campus', vendor)
       const nFw = devices.filter(d => d.subLayer === 'firewall').length
       expect(nFw).toBeGreaterThan(0)
-      for (const d of devices.filter(x => x.subLayer === 'distribution')) {
+      for (const d of handoffPeers(devices, 'campus').peers) {
         const handoffIps = new Set(stripComments(configs[d.id]).match(/\b10\.98\.\d+\.\d+/g) ?? [])
         // Each cluster's /29 contributes the SVI address plus the floating next-hop.
         expect(handoffIps.size, `${d.hostname}`).toBeGreaterThanOrEqual(2 * Math.ceil(nFw / 2))

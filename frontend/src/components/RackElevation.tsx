@@ -36,7 +36,7 @@ export interface RackLayoutOpts {
  * pair is different — it is the top-of-rack pair for the servers in that same
  * rack, so it stays together and pairs alternate between domains instead.
  */
-const SPLIT_PAIR_TIERS = new Set(['firewall', 'wan-edge', 'core', 'spine', 'distribution', 'sdwan-controller', 'oran-midhaul', 'oran-core', 'oran-timing', 'oran-cu'])
+const SPLIT_PAIR_TIERS = new Set(['firewall', 'wan-edge', 'core', 'spine', 'distribution', 'wlc', 'sdwan-controller', 'oran-midhaul', 'oran-core', 'oran-timing', 'oran-cu'])
 
 /**
  * The layout's redundancy from the two wizard selections (AQ3). Step 2's
@@ -104,7 +104,7 @@ const RACK_TOTAL_H = RACK_U * U_HEIGHT + MARGIN_TOP + MARGIN_BOTTOM
 
 const ROLE_ORDER = [
   'sdwan-controller', 'firewall', 'wan-edge', 'core', 'spine',
-  'distribution', 'leaf', 'access', 'gpu-compute', 'cloud-gw', 'cloud-transit',
+  'distribution', 'wlc', 'leaf', 'access', 'gpu-compute', 'cloud-gw', 'cloud-transit',
 ]
 
 const ROLE_COLORS: Record<string, { bg: string; border: string; text: string }> = {
@@ -116,6 +116,7 @@ const ROLE_COLORS: Record<string, { bg: string; border: string; text: string }> 
   'wan-edge':         { bg: '#4A2A0A', border: '#F59E0B', text: '#FDE68A' },
   'sdwan-controller': { bg: '#4A0A2A', border: '#F472B6', text: '#FBCFE8' },
   firewall:           { bg: '#5C1010', border: '#EF4444', text: '#FECACA' },
+  wlc:                { bg: '#0A3A4A', border: '#22D3EE', text: '#CFFAFE' },
   'gpu-compute':      { bg: '#4A0E4E', border: '#E879F9', text: '#F5D0FE' },
   'cloud-gw':         { bg: '#0A3A4A', border: '#22D3EE', text: '#CFFAFE' },
   'cloud-transit':    { bg: '#0A3A4A', border: '#22D3EE', text: '#CFFAFE' },
@@ -503,6 +504,7 @@ function RackLegend() {
     { label: 'WAN Edge', subLayer: 'wan-edge' },
     { label: 'SD-WAN Controller', subLayer: 'sdwan-controller' },
     { label: 'Firewall', subLayer: 'firewall' },
+    { label: 'Wireless Controller', subLayer: 'wlc' },
     { label: 'Cloud GW', subLayer: 'cloud-gw' },
   ]
   return (

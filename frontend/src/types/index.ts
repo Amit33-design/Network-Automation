@@ -22,6 +22,10 @@ export type UnderlayProtocol = 'ospf' | 'isis' | 'ebgp' | 'static'
 export type OrgSize = '' | 'startup' | 'smb' | 'midmarket' | 'enterprise' | 'hyperscale'
 export type BudgetTier = '' | 'smb' | 'mid' | 'enterprise' | 'hyperscale'
 export type FirewallModel = '' | 'perimeter' | 'distributed' | 'microseg' | 'none'
+/** Campus hierarchy (AQ14): '' lets the design size decide. */
+export type CampusTopology = '' | 'three-tier' | 'collapsed'
+/** Campus wireless LAN (AQ15): '' includes it. */
+export type CampusWireless = '' | 'none'
 export type DcTopology = 'hub-spoke' | 'full-mesh' | 'partial-mesh' | ''
 
 // ── Product catalog ───────────────────────────────────────────────────────────
@@ -210,6 +214,8 @@ export interface AppState {
   overlayProtocols: string[]
   protoFeatures: string[]
   firewallModel: FirewallModel
+  campusTopology: CampusTopology
+  campusWireless: CampusWireless
   redundancyModel: RedundancyModel
   numSites: number
   vpnType: VpnType

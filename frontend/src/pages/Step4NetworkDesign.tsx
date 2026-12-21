@@ -240,10 +240,10 @@ const USE_CASE_LABELS: Record<string, string> = {
 /** The matrix always includes the failed device, so its row shows the failure. */
 function getTopDevices(devices: BOMDevice[], failedId: string | null, n = 8): BOMDevice[] {
   // Priority order: firewall > spine > leaf > distribution > access > others
-  const order: Record<string, number> = { firewall: 0, spine: 1, leaf: 2, distribution: 3, access: 4 }
+  const order: Record<string, number> = { firewall: 0, core: 1, spine: 1, leaf: 2, distribution: 3, access: 4, wlc: 5 }
   const sorted = [...devices].sort((a, b) => (order[a.subLayer] ?? 9) - (order[b.subLayer] ?? 9))
   const perTier = Math.max(2, Math.floor(n / Math.max(1, new Set(sorted.map(d => d.subLayer)).size)))
-  const pick = sorted.filter(d => d.subLayer !== 'gpu-compute' && sorted.filter(x => x.subLayer === d.subLayer).indexOf(d) < perTier).slice(0, n)
+  const pick = sorted.filter(d => d.subLayer !== 'gpu-compute' && d.subLayer !== 'ap' && sorted.filter(x => x.subLayer === d.subLayer).indexOf(d) < perTier).slice(0, n)
   const failed = devices.find(d => d.id === failedId)
   return failed && !pick.includes(failed) ? [...pick, failed] : pick
 }
@@ -310,7 +310,7 @@ export function Step4NetworkDesign() {
     useCase, scale, siteCode, numSites, linkDistances, redundancy,
     underlayProtocol, overlayProtocols, protoFeatures, redundancyModel,
     totalEndpoints, bandwidthPerServer, oversubscription,
-    trafficPattern, firewallModel, compliance, vendorPrefs, appTypes,
+    trafficPattern, firewallModel, campusTopology, campusWireless, compliance, vendorPrefs, appTypes,
     devices, setDevices, nextStep, prevStep, budgetTier,
   } = useAppStore()
 
@@ -325,8 +325,8 @@ export function Step4NetworkDesign() {
   const lldRef = useRef<HTMLDivElement>(null)
 
   const { summary, grandTotal, devices: generatedDevices } = useMemo(
-    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, overlayProtocols, numSites, budgetTier }),
-    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, overlayProtocols, numSites, budgetTier]
+    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, campusWireless, overlayProtocols, numSites, budgetTier }),
+    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, campusWireless, overlayProtocols, numSites, budgetTier]
   )
 
   useEffect(() => { setDevices(generatedDevices) }, [generatedDevices, setDevices])

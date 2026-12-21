@@ -83,7 +83,7 @@ describe('source interfaces are defined (AM3)', () => {
   it('Arista campus uses the EOS management plane, not IOS-XE', () => {
     const devs = buildDeviceList({ useCase: 'campus', scale: 'medium', siteCode: 'T', vendorPrefs: ['Arista'] })
     const cfgs = generateAllConfigs(devs, 'campus')
-    const eos = devs.filter(d => d.vendor === 'Arista')
+    const eos = devs.filter(d => d.vendor === 'Arista' && d.subLayer !== 'ap')
     expect(eos.length).toBeGreaterThan(0)
     for (const d of eos) {
       const live = stripComments(cfgs[d.id])

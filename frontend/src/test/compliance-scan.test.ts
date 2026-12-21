@@ -12,6 +12,8 @@ const BASE_STATE: AppState = {
   siteCode: 'TST',
   scale: 'medium',
   redundancy: 'dual',
+  campusTopology: '',
+  campusWireless: '',
   linkDistances: { 'spine-leaf': 100, 'dist-access': 50, 'core-dist': 200, 'wan-edge': 5000 },
   // AJ2 — this fixture is named "a well-configured design" and is used by the
   // pass-path tests, but it declared a perimeter firewall and a VXLAN overlay

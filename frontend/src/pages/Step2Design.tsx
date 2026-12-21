@@ -60,7 +60,7 @@ function computeScore(
   const ucMap: Record<string, Record<string, number>> = {
     dc:         { spine: 25, leaf: 25, firewall: 20 },
     gpu:        { spine: 25, leaf: 25 },
-    campus:     { distribution: 25, access: 25, firewall: 22 },
+    campus:     { core: 25, distribution: 25, access: 25, firewall: 22, wlc: 25, ap: 25 },
     wan:        { 'wan-edge': 25 },
     multisite:  { spine: 22, leaf: 22, 'wan-edge': 25, firewall: 20 },
     multicloud: { 'cloud-transit': 25, 'cloud-gw': 25 },
@@ -256,13 +256,13 @@ export function Step2Design() {
   const { useCase, scale, siteCode, linkDistances, devices, setDevices,
           totalEndpoints, bandwidthPerServer, oversubscription,
           underlayProtocol, compliance, vendorPrefs, overlayProtocols,
-          trafficPattern, firewallModel, budgetTier, appTypes, protoFeatures,
+          trafficPattern, firewallModel, campusTopology, campusWireless, numSites, budgetTier, appTypes, protoFeatures,
           nextStep, prevStep } = useAppStore()
   const [activeTab, setActiveTab] = useState<Tab>('devices')
 
   const { summary, grandTotal, devices: generatedDevices } = useMemo(
-    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, overlayProtocols, budgetTier }),
-    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, overlayProtocols, budgetTier]
+    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, campusWireless, overlayProtocols, numSites, budgetTier }),
+    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, campusWireless, overlayProtocols, numSites, budgetTier]
   )
 
   useEffect(() => { setDevices(generatedDevices) }, [generatedDevices, setDevices])
@@ -710,7 +710,7 @@ export function Step2Design() {
           </div>
           {(() => {
             const RACK_U = 42
-            const roleOrder = ['firewall','wan-edge','border','spine','distribution','leaf','access','server','gpu']
+            const roleOrder = ['firewall','wan-edge','border','core','spine','distribution','wlc','leaf','access','server','gpu']
             const sorted = [...allRows].sort((a, b) => {
               const ai = roleOrder.findIndex(r => a.subLayer?.includes(r))
               const bi = roleOrder.findIndex(r => b.subLayer?.includes(r))

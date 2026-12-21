@@ -2,7 +2,7 @@ import type {
   AppState, BOMDevice, CableLink, OpticsEntry,
   UseCase, Scale, Compliance, TrafficPattern,
   BandwidthPerServer, UnderlayProtocol, RedundancyModel,
-  VpnType, FirewallModel, DcTopology, OrgSize, BudgetTier,
+  VpnType, FirewallModel, CampusTopology, CampusWireless, DcTopology, OrgSize, BudgetTier,
   AppType, Redundancy,
 } from '@/types'
 import { computeTCO } from '@/lib/bom'
@@ -38,6 +38,8 @@ export interface DesignExport {
     overlayProtocols: string[]
     protoFeatures: string[]
     firewallModel: FirewallModel
+    campusTopology?: CampusTopology
+    campusWireless?: CampusWireless
     redundancyModel: RedundancyModel
     numSites: number
     vpnType: VpnType
@@ -107,6 +109,8 @@ export function serializeDesign(state: AppState): DesignExport {
       overlayProtocols: state.overlayProtocols,
       protoFeatures: state.protoFeatures,
       firewallModel: state.firewallModel,
+      campusTopology: state.campusTopology,
+      campusWireless: state.campusWireless,
       redundancyModel: state.redundancyModel,
       numSites: state.numSites,
       vpnType: state.vpnType,
@@ -202,6 +206,8 @@ export function applyDesignImport(data: DesignExport): Partial<AppState> {
     if (r.overlayProtocols) state.overlayProtocols = r.overlayProtocols
     if (r.protoFeatures) state.protoFeatures = r.protoFeatures
     if (r.firewallModel !== undefined) state.firewallModel = r.firewallModel
+    if (r.campusTopology !== undefined) state.campusTopology = r.campusTopology
+    if (r.campusWireless !== undefined) state.campusWireless = r.campusWireless
     if (r.redundancyModel) state.redundancyModel = r.redundancyModel
     if (r.numSites !== undefined) state.numSites = r.numSites
     if (r.vpnType !== undefined) state.vpnType = r.vpnType

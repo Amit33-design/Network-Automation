@@ -1,5 +1,5 @@
 import type { AppType, BOMDevice, UseCase } from '@/types'
-import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, campusBlocks, campusMgmtIp, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
+import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, campusBlocks, campusMgmtIp, campusCores, campusCoreLoopback, coreInterconnect, CORE_ICL, WLAN_VLANS, wirelessControl, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
 
 // ── IPAM data model ──────────────────────────────────────────────────────────
 // Canonical IP / VLAN / VNI planning, derived from the BOM + intent. This is
@@ -103,10 +103,20 @@ export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
     rows.push({ device: `… +${leaves.length - 10} more`, layer: 'Leaf', iface: '—', ip: `${roleIp('10.255.2.1', RoleSlot.LeafLoopback, 10)} – ${roleIp('10.255.2.1', RoleSlot.LeafLoopback, leaves.length - 1)}`, prefix: '/32', purpose: 'Same scheme continues' })
   }
 
+  devices.filter(d => d.subLayer === 'core').forEach((d, i, all) => {
+    rows.push({ device: d.hostname, layer: 'Core', iface: 'Loopback0', ip: campusCoreLoopback(i), prefix: '/32', purpose: `Router-ID and management source · core ${i + 1} of ${all.length}` })
+    const icl = coreInterconnect(d, devices)
+    if (icl) rows.push({ device: d.hostname, layer: 'Core', iface: `Vlan${CORE_ICL.vlan}`, ip: icl.localIp, prefix: '/31', purpose: `Core interconnect to ${icl.peer.hostname}` })
+  })
   dists.forEach((d, i) => {
     rows.push({ device: d.hostname, layer: 'Distribution', iface: 'Loopback0', ip: roleIp('10.255.3.1', RoleSlot.CampusLoopback, i), prefix: '/32', purpose: `Router-ID · device ${i + 1} of ${dists.length}` })
   })
 
+  devices.filter(d => d.subLayer === 'wlc').slice(0, 2).forEach((d, i, all) => {
+    const w = WLAN_VLANS.wlc
+    if (i === 0) rows.push({ device: d.hostname, layer: 'Wireless', iface: `Vlan${w.id}`, ip: w.ip, prefix: '/24', purpose: 'Wireless management interface, shared by the HA pair' })
+    if (all.length > 1) rows.push({ device: d.hostname, layer: 'Wireless', iface: `Vlan${w.id} (RMI)`, ip: w.rmi[i], prefix: '/24', purpose: `Redundancy management interface · chassis ${i + 1}` })
+  })
   const showAccess = access.slice(0, 8)
   showAccess.forEach(d => {
     rows.push({ device: d.hostname, layer: 'Access', iface: 'Vlan99', ip: campusMgmtIp(d, devices), prefix: '/24', purpose: 'OOB management SVI' })
@@ -126,7 +136,19 @@ export function genVLANs(useCase: string, devices: BOMDevice[] = [], appTypes: A
     id: g.vlan, name: `FW-TRANSIT-${g.cluster + 1}`, subnet: `${g.net}/${FW_HANDOFF_PREFIX}`, gw: `${g.ip} (${g.peer.hostname})`,
     dhcp: 'Static', purpose: `Firewall HA cluster transit — floating ${g.fwIp}`, layer: 'fw',
   }))
-  return [...genVLANsBase(useCase, devices, appTypes), ...transit]
+  const core: VLANRow[] = campusCores(devices).length > 1 ? [{
+    id: CORE_ICL.vlan, name: CORE_ICL.name, subnet: `${CORE_ICL.net}/31`, gw: '—', dhcp: 'Static', purpose: 'Routed link between the core switches', layer: 'mgmt',
+  }] : []
+  const ctl = wirelessControl(devices)
+  const wireless: VLANRow[] = !ctl ? [] : [
+    ...campusBlocks(devices).map(({ id }, _i, all) => ({ id: WLAN_VLANS.ap.id, name: WLAN_VLANS.ap.name, subnet: `<CHANGE-ME-${id === 1 ? 'site' : `block${id}`}-ap-subnet>`, gw: 'FHRP VIP (distribution pair)', dhcp: 'Site DHCP (controller option)', purpose: `Access points, ${ctl.label}${all.length > 1 ? ` (block ${id})` : ''}`, layer: 'access' })),
+    ...(ctl.mode === 'wlc' ? [
+      { id: WLAN_VLANS.corp.id, name: WLAN_VLANS.corp.name, subnet: '<CHANGE-ME-wlan-corp-subnet>', gw: 'FHRP VIP (first distribution pair)', dhcp: 'Site DHCP', purpose: 'Staff WLAN, WPA3-Enterprise', layer: 'access' },
+      { id: WLAN_VLANS.guest.id, name: WLAN_VLANS.guest.name, subnet: '<CHANGE-ME-wlan-guest-subnet>', gw: 'FHRP VIP (first distribution pair)', dhcp: 'Site DHCP', purpose: 'Guest WLAN, internet only', layer: 'access' },
+      { id: WLAN_VLANS.wlc.id, name: WLAN_VLANS.wlc.name, subnet: WLAN_VLANS.wlc.subnet, gw: WLAN_VLANS.wlc.vip, dhcp: 'Static', purpose: 'Wireless controller management', layer: 'mgmt' },
+    ] : []),
+  ]
+  return [...genVLANsBase(useCase, devices, appTypes), ...wireless, ...core, ...transit]
 }
 
 function genVLANsBase(useCase: string, devices: BOMDevice[], appTypes: AppType[]): VLANRow[] {

@@ -47,7 +47,7 @@ export function ownAddresses(config: string): Set<string> {
   return new Set([...stripComments(config).matchAll(/(?:ip(?:v4)? address|ipaddress|address)\s+(\d+\.\d+\.\d+\.\d+)/g)].map(m => m[1]))
 }
 
-const LAYER: Record<string, string> = { spine: 'Spine', leaf: 'Leaf', distribution: 'Distribution', access: 'Access', core: 'Core', firewall: 'Firewall' }
+const LAYER: Record<string, string> = { spine: 'Spine', leaf: 'Leaf', distribution: 'Distribution', access: 'Access', core: 'Core', wlc: 'Wireless controller', firewall: 'Firewall' }
 const list = (xs: string[], cap: number) => xs.slice(0, cap).join(', ') + (xs.length > cap ? ` +${xs.length - cap} more` : '')
 
 function addressFamilies(cfg: string): string {

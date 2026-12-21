@@ -85,7 +85,7 @@ function groupOf(dev: BOMDevice): string {
  * looked complete and connected to nothing.
  */
 export function buildAnsibleInventory(devices: BOMDevice[]): string {
-  const real = devices.filter(d => !['gpu-compute', 'cloud-gw', 'cloud-transit'].includes(d.subLayer))
+  const real = devices.filter(d => !['gpu-compute', 'cloud-gw', 'cloud-transit', 'ap'].includes(d.subLayer))
   if (!real.length) return '# No CLI-manageable devices in this design.\n'
 
   const groups = new Map<string, BOMDevice[]>()
@@ -139,7 +139,7 @@ export function buildAnsiblePlaybook(
   devices: BOMDevice[],
   configs: Record<string, string> = {},
 ): string {
-  const real = devices.filter(d => !['gpu-compute', 'cloud-gw', 'cloud-transit'].includes(d.subLayer))
+  const real = devices.filter(d => !['gpu-compute', 'cloud-gw', 'cloud-transit', 'ap'].includes(d.subLayer))
   if (!real.length) return '# No CLI-manageable devices in this design.\n'
 
   const byPlatform = new Map<ZTPPlatform, BOMDevice[]>()

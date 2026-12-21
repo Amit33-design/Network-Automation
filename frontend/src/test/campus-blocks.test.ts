@@ -5,10 +5,11 @@ import { cableGraph } from '@/lib/failure-sim'
 import { genVLANs } from '@/lib/ipam'
 import { stripComments } from '@/lib/config-text'
 
-/** AQ13 — a campus with several distribution pairs spreads its access switches over them. */
+/** AQ13 — a campus with several distribution pairs spreads its access switches over them.
+ *  Collapsed and wired-only here; campus-three-tier.test.ts covers the core and Wi-Fi. */
 const VENDORS = ['Cisco', 'Arista', 'Juniper', 'Fortinet', 'HPE Aruba', 'Extreme Networks']
 const design = (vendor: string, totalEndpoints = 5000) => {
-  const { devices } = buildBOM({ useCase: 'campus', scale: 'large', siteCode: 'T', vendorPrefs: [vendor], totalEndpoints })
+  const { devices } = buildBOM({ useCase: 'campus', scale: 'large', siteCode: 'T', vendorPrefs: [vendor], totalEndpoints, campusTopology: 'collapsed', campusWireless: 'none' })
   return { devices, configs: generateAllConfigs(devices, 'campus'), cabling: buildCabling(devices, {} as never) }
 }
 

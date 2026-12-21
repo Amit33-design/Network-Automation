@@ -202,6 +202,8 @@ const LAYER_STYLE: Record<string, { color: string; border: string; textColor: st
   distribution: { color: '#082840', border: '#38BDF8', textColor: '#BAE6FD' },
   leaf:         { color: '#0B3D1E', border: '#4ADE80', textColor: '#BBF7D0' },
   access:       { color: '#062A12', border: '#22C55E', textColor: '#86EFAC' },
+  wlc:          { color: '#0A3A4A', border: '#22D3EE', textColor: '#CFFAFE' },
+  ap:           { color: '#252219', border: '#67E8F9', textColor: '#CFFAFE' },
   host:         { color: '#252219', border: '#A8A29E', textColor: '#E7E5E4' },
   gpu:          { color: '#083B25', border: '#34D399', textColor: '#A7F3D0' },
   storage:      { color: '#0F0C35', border: '#818CF8', textColor: '#C7D2FE' },
@@ -235,7 +237,7 @@ export const HEALTH_LABEL: Record<HealthStatus, string> = {
 // Baseline CPU% per layer — GPU/spine/core run hotter than access/OOB.
 const HEALTH_BASELINE_CPU: Record<string, number> = {
   gpu: 64, spine: 46, core: 46, leaf: 32, distribution: 30,
-  'corp-fw': 28, 'edge-fw': 28, 'wan-edge': 35, access: 20, storage: 24, oob: 12, host: 18,
+  'corp-fw': 28, 'edge-fw': 28, 'wan-edge': 35, access: 20, wlc: 22, ap: 15, storage: 24, oob: 12, host: 18,
   'oran-core': 55, 'oran-cu': 48, 'oran-du': 58, 'oran-fronthaul': 30, 'oran-midhaul': 35, 'oran-ru': 40, 'oran-timing': 10,
 }
 
@@ -379,8 +381,10 @@ const HLD_ROWS: HldRowSpec[] = [
   { sub: 'core',             layer: 'core',         label: 'CORE',               cap: 2, group: 'fabric' },
   { sub: 'spine',            layer: 'spine',        label: 'SPINE',              cap: 4, group: 'fabric' },
   { sub: 'distribution',     layer: 'distribution', label: 'DISTRIBUTION',       cap: 4, group: 'fabric' },
+  { sub: 'wlc',              layer: 'wlc',          label: 'WIRELESS CTRL',  cap: 2, group: 'fabric' },
   { sub: 'leaf',             layer: 'leaf',         label: 'LEAF',               cap: 6, group: 'fabric' },
   { sub: 'access',           layer: 'access',       label: 'ACCESS',             cap: 6, group: 'fabric' },
+  { sub: 'ap',               layer: 'ap',           label: 'ACCESS POINTS',      cap: 6, group: 'fabric' },
   { sub: 'gpu-compute',      layer: 'gpu',          label: 'GPU COMPUTE',        cap: 6, group: 'compute' },
   { sub: 'oran-core',        layer: 'oran-core',    label: '5GC / UPF',          cap: 2, group: 'ran' },
   { sub: 'oran-midhaul',     layer: 'oran-midhaul', label: 'MIDHAUL',            cap: 2, group: 'ran' },
@@ -483,8 +487,11 @@ export function buildDesignTopology(
     const subnet = va.find(v => v.peer === b.hostname && v.ip.includes('.'))?.ip
       ?? fabricInterfaceView(b, devices, uc).find(v => v.peer === a.hostname && v.ip.includes('.'))?.ip ?? ''
     const protocol = kind === 'fabric' ? `${underlayShort}`
-      : kind === 'firewall' ? 'Routed handoff (transit VLAN)'
+      : kind === 'firewall' ? 'Transit VLAN'
       : kind === 'peer-link' ? `${pairTech(cfgs[a.id] ?? '') ?? 'HA'} peer-link`
+      : kind === 'core' ? 'OSPF /31'
+      : kind === 'wlc' ? 'LACP trunk'
+      : kind === 'ap' ? 'PoE'
       : kind === 'campus' ? '802.1Q trunk'
       : kind === 'host' ? 'Server access' : kind
     links.push(mkLink(nodeId(a), nodeId(b), speed, protocol, ports[0], ports[1], subnet, { isHaSync: kind === 'peer-link' }))
@@ -573,8 +580,11 @@ export function buildDesignTopology(
       desc: 'GPU server → ToR → spine → ToR → GPU server',
       nodeSeq: [id(first('gpu-compute')), id(leaves[0]), id(first('spine')), id(leaves[1]), id(first('gpu-compute', 1))] },
     { id: 'campus', icon: '⬆', label: 'Campus egress', color: '#8B5CF6', animDur: 2.0,
-      desc: 'Access → distribution → firewall',
-      nodeSeq: [id(first('access')), id(first('distribution')), id(first('firewall'))] },
+      desc: first('core') ? 'Access → distribution → core → firewall' : 'Access → distribution → firewall',
+      nodeSeq: [id(first('access')), id(first('distribution')), ...(first('core') ? [id(first('core'))] : []), id(first('firewall'))] },
+    { id: 'wifi', icon: '📶', label: 'Wi-Fi client', color: '#22D3EE', animDur: 2.2,
+      desc: 'Access point → access → distribution → wireless controller (CAPWAP tunnel)',
+      nodeSeq: [id(first('ap')), id(first('access')), id(first('distribution')), id(first('wlc'))] },
     { id: 'wan', icon: '↔', label: 'Site to site', color: '#F59E0B', animDur: 2.0,
       desc: 'WAN edge pair at a site',
       nodeSeq: [id(first('wan-edge')), id(first('wan-edge', 1))] },

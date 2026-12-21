@@ -25,7 +25,7 @@ import { buildNetBoxDcimExport, netboxRackPosition } from '@/lib/netbox-dcim'
 import { computeCapacityPlan } from '@/lib/capacity-planning'
 import type { BOMDevice, UseCase } from '@/types'
 
-const NON_NETWORK = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit'])
+const NON_NETWORK = new Set(['gpu-compute', 'cloud-gw', 'cloud-transit', 'ap'])
 const SPINE_LEAF_CASES = new Set(['dc', 'gpu', 'multisite'])
 
 interface Journey {
@@ -234,7 +234,9 @@ function assertUniversalInvariants(j: Journey, p: ReturnType<typeof runPipeline>
     }
     const handoffDevices = p.devices.filter(d => (p.configs[d.id] ?? '').includes('FW-HANDOFF'))
     for (const d of handoffDevices) {
-      expect(['leaf', 'distribution'], `${ctx}: ${d.subLayer} must not own the handoff`).toContain(d.subLayer)
+      // AQ14: a campus with a core lands its firewalls there, and nowhere else.
+      const allowed = p.devices.some(x => x.subLayer === 'core') ? ['core'] : ['leaf', 'distribution']
+      expect(allowed, `${ctx}: ${d.subLayer} must not own the handoff`).toContain(d.subLayer)
     }
     // Every fabric vendor's leaf must configure the handoff it is cabled for.
     // Z3/Z8/Z3b closed all six; the set is the guard against a new vendor

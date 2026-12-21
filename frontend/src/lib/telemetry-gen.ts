@@ -99,8 +99,9 @@ export interface TelemetryTarget {
   role:     string
 }
 
-/** Compute/host tiers — not network elements, so out of scope for both collectors. */
-const HOST_SUBLAYERS = new Set(['gpu-compute'])
+/** Compute/host tiers — not network elements, so out of scope for both collectors.
+ *  Access points are polled through their controller or cloud, not one by one. */
+const HOST_SUBLAYERS = new Set(['gpu-compute', 'ap'])
 
 /** SNMP is universal: every network element has an agent, firewalls included. */
 export const SNMP_PORT = 161

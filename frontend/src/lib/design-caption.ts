@@ -7,7 +7,7 @@
  */
 import type { BOMDevice } from '@/types'
 import { extractFacts, factPlatform, type DeviceFacts } from '@/lib/config-facts'
-import { CAMPUS_VLANS, campusBlocks, STORAGE_SEGMENTS, TENANT_OVERLAY } from '@/lib/configgen'
+import { CAMPUS_VLANS, WLAN_VLANS, campusBlocks, STORAGE_SEGMENTS, TENANT_OVERLAY } from '@/lib/configgen'
 import { stripComments } from '@/lib/config-text'
 
 /**
@@ -88,6 +88,9 @@ export function nodeFeatures(dev: BOMDevice, cfg: string, f: DeviceFacts | undef
   if (/^\s*(ipv6 address|.*family inet6 address|nv set interface \S+ ip address [0-9a-f:]+\/|.*ipv6-unicast)/m.test(cfg)) out.push('IPv6 dual-stack')
   if (RE_STORAGE.test(cfg) && dev.subLayer === 'leaf') out.push('Storage QoS')
   if (/dot1x|authentication port-control|802\.1X/i.test(cfg) && dev.subLayer === 'access') out.push('802.1X')
+  if (/akm dot1x-sha256/.test(cfg)) out.push('WPA3-Enterprise')
+  if (/mode sso/.test(cfg)) out.push('HA SSO')
+  if (/wireless-controller vap/.test(cfg)) out.push('Wireless controller')
   if (/high-availability|chassis cluster|config system ha|failover/i.test(cfg) && dev.subLayer === 'firewall') out.push('HA cluster')
   if (border) out.push('Firewall handoff (border leaf)')
   if (dev.subLayer.startsWith('cloud-')) out.push('Provisioned by Terraform')
@@ -148,7 +151,7 @@ export function tierCaption(
   const parts: string[] = []
   switch (sub) {
     case 'firewall': {
-      const peers = devices.some(d => d.subLayer === 'leaf') ? 'the border leaves' : 'the distribution pair'
+      const peers = devices.some(d => d.subLayer === 'leaf') ? 'the border leaves' : devices.some(d => d.subLayer === 'core') ? 'the core' : 'the distribution pair'
       parts.push(/high-availability|chassis cluster|config system ha|failover/i.test(text) ? 'Firewall HA cluster' : 'Firewalls')
       parts.push(`transit VLAN /29 handoff to ${peers}`)
       break
@@ -180,6 +183,14 @@ export function tierCaption(
       parts.push(`L3 gateway for VLAN ${CAMPUS_VLANS.data.id}`)
       break
     }
+    case 'core':
+      if (underlay) parts.push(underlay === 'OSPF' ? 'OSPF area 0' : underlay)
+      parts.push('routed /31 to every distribution switch', 'no user VLANs')
+      break
+    case 'wlc':
+      parts.push(/mode sso/.test(text) ? 'HA SSO pair' : 'Controller', 'CAPWAP to the access points', `VLAN ${WLAN_VLANS.wlc.id}`)
+      if (/akm dot1x-sha256/.test(text)) parts.push('WPA3-Enterprise')
+      break
     case 'access':
       if (/dot1x|authentication port-control|802\.1X|port-security 802-1x/i.test(text)) parts.push('802.1X')
       if (/\bpoe\b|power inline/i.test(text)) parts.push('PoE')

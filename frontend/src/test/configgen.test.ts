@@ -1828,7 +1828,7 @@ describe('Firewall attaches to border leaves, not spines (group Z3)', () => {
       makeDevice({ id: 'f1', hostname: 'IAD-FW-A01', vendor: 'Cisco', subLayer: 'firewall', role: 'firewall', model: 'Firepower 4145 NGFW' }),
     ]
     const c = generateAllConfigs(devices, 'campus')
-    expect(c['d1']).toMatch(/interface Vlan3900[\s\S]*?ip ospf 10 area 0/)
+    expect(c['d1']).toMatch(/router ospf 1\n[\s\S]*?network 10\.98\.1\.0 0\.0\.0\.7 area 0/)
     expect(c['d1']).toMatch(/ip route 0\.0\.0\.0 0\.0\.0\.0 10\.98\.1\.2\n/)
     expect(c['d1']).toMatch(/default-information originate/)
   })
@@ -2359,7 +2359,7 @@ describe('SSH management-plane hardening (AJ1)', () => {
       for (const uc of ['dc', 'campus', 'gpu'] as const) {
         const devices = buildDeviceList({ useCase: uc, scale: 'medium', siteCode: 'T', vendorPrefs: [vendor] })
         const configs = generateAllConfigs(devices, uc)
-        const missing = devices.filter(d => !RE_SSH.test(configs[d.id] ?? ''))
+        const missing = devices.filter(d => d.subLayer !== 'ap' && !RE_SSH.test(configs[d.id] ?? ''))
         expect(missing.map(d => `${d.hostname}(${d.vendor})`), `${vendor}/${uc}`).toEqual([])
       }
     }

@@ -31,7 +31,7 @@ export function physicalLinkRows(devices: BOMDevice[], cabling: CableLink[], opt
 
 const TIER_TITLE: Record<string, string> = {
   firewall: 'Firewalls', 'wan-edge': 'WAN edge', core: 'Core', spine: 'Spines', leaf: 'Leaves',
-  distribution: 'Distribution', access: 'Access', 'gpu-compute': 'GPU servers',
+  distribution: 'Distribution', access: 'Access', wlc: 'Wireless controllers', ap: 'Access points', 'gpu-compute': 'GPU servers',
 }
 /** Devices drawn per tier; the rest share one "+N more" node. */
 const TIER_CAP = 8
@@ -42,7 +42,7 @@ export function mermaidDiagram(devices: BOMDevice[], cabling: CableLink[], useCa
   const lines = ['graph TD', '']
   for (const sub of new Set(devices.map(d => d.subLayer as string))) {
     const tier = devices.filter(d => d.subLayer === sub)
-    const cap = sub === 'gpu-compute' ? 0 : tier.length > TIER_CAP ? TIER_CAP : tier.length
+    const cap = sub === 'gpu-compute' || sub === 'ap' ? 0 : tier.length > TIER_CAP ? TIER_CAP : tier.length
     lines.push(`  subgraph ${id(sub)}["${TIER_TITLE[sub] ?? sub}"]`)
     for (const d of tier.slice(0, cap)) { node.set(d.hostname, id(d.hostname)); lines.push(`    ${id(d.hostname)}["${d.hostname}<br/>${d.model}"]`) }
     if (tier.length > cap) {
