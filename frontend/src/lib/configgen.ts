@@ -7422,7 +7422,7 @@ logging
  * (e.g. ASR 1002-HX) and Catalyst SD-WAN vEdge run IOS-XE, so they fall through
  * to iosxeWanConfig().
  */
-function isIosXrPlatform(dev: BOMDevice): boolean {
+export function isIosXrPlatform(dev: BOMDevice): boolean {
   const model = (dev.model || '').toUpperCase()
   const features = (dev.features || []).map(f => f.toUpperCase())
   if (features.includes('IOS-XR') || features.includes('IOSXR')) return true

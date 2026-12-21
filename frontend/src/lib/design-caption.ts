@@ -39,6 +39,7 @@ export function configAsn(cfg: string): string | undefined {
     ?? cfg.match(/^configure bgp AS-number (\d+)/m)
     ?? cfg.match(/^nv set router bgp autonomous-system (\d+)/m)
     ?? cfg.match(/^\s*autonomous-system (\d+)/m)
+    ?? cfg.match(/^set protocols bgp (?:group \S+ )?local-as (\d+)/m)
   return m?.[1]
 }
 

@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useState, useRef } from 'react'
 import { useAppStore } from '@/store/useAppStore'
-import { buildBOM, buildCabling, computeTCO, validateBOM } from '@/lib/bom'
+import { buildBOM, buildCabling, buildOptics, computeTCO, validateBOM } from '@/lib/bom'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { HLDTopologyDiagram } from '@/components/HLDTopologyDiagram'
 import { LLDTopologyDiagram } from '@/components/LLDTopologyDiagram'
 import { RackElevation, computeRackLayout, rackRedundancy } from '@/components/RackElevation'
 import { formatUSD, cn } from '@/lib/utils'
-import { haPairInfo, DCI_RT_ASN } from '@/lib/configgen'
+import { haPairInfo, DCI_RT_ASN, CAMPUS_VLANS, fabricOverlay, generateAllConfigs } from '@/lib/configgen'
+import { routingDesign, routePropagation, type BgpRow } from '@/lib/routing-design'
+import { physicalLinkRows, mermaidDiagram } from '@/lib/plant-view'
+import { fhrpKind, pairTech } from '@/lib/design-caption'
 import { genIPBlocks, genIPRows, genVLANs, genVNIs, buildNetBoxIpamExport } from '@/lib/ipam'
 import { buildNetBoxDcimExport } from '@/lib/netbox-dcim'
 import { downloadDesignJSON, downloadDesignMarkdown, validateDesignImport, applyDesignImport, serializeDesign } from '@/lib/design-export'
@@ -101,81 +104,12 @@ const VENDOR_BADGE_COLORS: Record<string, string> = {
   Aviatrix: 'bg-purple-900/60 text-purple-300 border border-purple-700/30',
 }
 
-// ── Routing data generator ───────────────────────────────────────
-interface BGPRow   { device: string; layer: string; asn: string; role: string; peers: string; af: string }
-interface ProtoRow { proto: string; domain: string; config: string; timers: string; note: string }
-interface OSPFRow  { area: string; devices: string; type: string; auth: string; timers: string; note: string }
-
-function genRoutingData(useCase: string, underlayProtocol: string, overlayProtocols: string[], devices: BOMDevice[]) {
-  const isDC     = useCase === 'dc' || useCase === 'multisite'
-  const isCampus = useCase === 'campus'
-  const isGPU    = useCase === 'gpu'
-  const hasVXLAN = overlayProtocols.some(o => /vxlan/i.test(o))
-  const hasMPLS  = overlayProtocols.some(o => /mpls/i.test(o))
-
-  const bgpRows:   BGPRow[]   = []
-  const protoRows: ProtoRow[] = []
-  const ospfRows:  OSPFRow[]  = []
-
-  const spines = devices.filter(d => d.subLayer === 'spine')
-  const leaves = devices.filter(d => d.subLayer === 'leaf')
-
-  if (isDC) {
-    const af = hasVXLAN ? 'IPv4 Unicast, L2VPN EVPN' : hasMPLS ? 'IPv4 Unicast, VPNv4' : 'IPv4 Unicast'
-    spines.slice(0, 4).forEach(d => {
-      bgpRows.push({ device: d.hostname, layer: 'Spine', asn: '65000', role: 'eBGP Route Reflector', peers: leaves.map(l => l.hostname).slice(0, 4).join(', ') + (leaves.length > 4 ? '…' : ''), af })
-    })
-    leaves.slice(0, 6).forEach((d, i) => {
-      bgpRows.push({ device: d.hostname, layer: 'Leaf', asn: `6500${i + 1}`, role: 'eBGP (dual-homed)', peers: spines.map(s => s.hostname).join(', '), af })
-    })
-    if (leaves.length > 6) bgpRows.push({ device: `+${leaves.length - 6} more leaves`, layer: 'Leaf', asn: '6500X', role: 'eBGP (dual-homed)', peers: 'Same spine peers', af })
-
-    if (underlayProtocol === 'ospf') {
-      ospfRows.push({ area: '0 (Backbone)', devices: `All ${spines.length} spines + ${leaves.length} leaves`, type: 'Normal', auth: 'MD5 / SHA-1', timers: '3s / Dead 9s', note: 'Point-to-point /31 links — no DR/BDR election' })
-      protoRows.push({ proto: 'OSPF v2', domain: 'DC Underlay', config: 'Area 0 · /31 P2P links · Loopback0 /32 · BFD co-req', timers: '3s / Dead 9s', note: 'Loopbacks reachable → VTEP tunnels up' })
-    }
-    if (underlayProtocol === 'isis') {
-      protoRows.push({ proto: 'IS-IS L2', domain: 'DC Underlay', config: 'NET 49.0001.xxxx · wide metrics · BFD · loopback0', timers: '3s / Dead 9s', note: 'All spines + leaves · loopback /32 redistribution' })
-    }
-    if (underlayProtocol === 'ebgp') {
-      protoRows.push({ proto: 'eBGP Underlay', domain: 'DC Underlay', config: 'BGP unnumbered · multipath relax · BFD · 64-way ECMP', timers: '3s / Hold 9s', note: 'No IGP — pure BGP underlay + EVPN overlay' })
-    }
-    if (hasVXLAN) protoRows.push({ proto: 'BGP EVPN', domain: 'Overlay — VXLAN', config: 'Type-2 MAC-IP · Type-3 IMET · Type-5 IP Prefix · Anycast GW · per-tenant L3VNI', timers: '3s / Hold 9s', note: 'VNI 100000+ for L2 · VNI 999000+ for L3VRF' })
-    if (hasMPLS)  protoRows.push({ proto: 'BGP + LDP/SR', domain: 'Overlay — MPLS', config: 'VPNv4/VPNv6 · SR-MPLS label stack · RSVP-TE optional', timers: '5s / Hold 15s', note: 'Per-VRF label · traffic-engineering paths' })
-  }
-
-  if (isCampus) {
-    bgpRows.push({ device: 'CORE-01/02', layer: 'Core', asn: '65100', role: 'iBGP Route Reflector', peers: 'DIST-01..04, FW-01', af: 'IPv4 Unicast' })
-    bgpRows.push({ device: 'FW-01', layer: 'Firewall', asn: '65200', role: 'eBGP upstream (ISP)', peers: 'ISP AS / MPLS PE', af: 'IPv4 Unicast, default' })
-    if (underlayProtocol === 'ospf') {
-      ospfRows.push({ area: '0 (Backbone)', devices: 'CORE-01, CORE-02, DIST-01..04', type: 'Normal', auth: 'MD5 Auth', timers: '10s / Dead 40s', note: 'All distribution & core links in Area 0' })
-      ospfRows.push({ area: '1 (Access-Bldg-A)', devices: 'DIST-01, ACC-01, ACC-02', type: 'Stub', auth: 'MD5 Auth', timers: '10s / Dead 40s', note: 'Stub area — no external routes' })
-      ospfRows.push({ area: '2 (Access-Bldg-B)', devices: 'DIST-02, ACC-03, ACC-04', type: 'Stub', auth: 'MD5 Auth', timers: '10s / Dead 40s', note: 'Stub area — default route only' })
-      protoRows.push({ proto: 'OSPF v2', domain: 'Underlay — Campus', config: 'Process 1 · Areas 0,1,2 · Router-ID = Loopback0 · BFD', timers: '10s / Dead 40s', note: 'Area 0 backbone · stub areas at access' })
-    }
-    if (underlayProtocol === 'isis') {
-      protoRows.push({ proto: 'IS-IS L2', domain: 'Underlay — Campus', config: 'Single area · wide metrics · loopback0 NET addr', timers: '3s / Dead 9s', note: 'Uncommon for campus — CVD recommends OSPF' })
-    }
-  }
-
-  if (isGPU) {
-    bgpRows.push({ device: 'GPU-SPINE-01/02', layer: 'Spine', asn: '65010', role: 'eBGP RR · ECMP 64-way', peers: 'All TOR switches', af: 'IPv4 Unicast' })
-    leaves.slice(0, 4).forEach((d, i) => {
-      bgpRows.push({ device: d.hostname, layer: 'GPU TOR', asn: `6501${i + 1}`, role: 'eBGP dual-homed', peers: 'GPU-SPINE-01, GPU-SPINE-02', af: 'IPv4 Unicast' })
-    })
-    protoRows.push({ proto: 'BGP (unnumbered)', domain: 'GPU Fabric', config: 'Unnumbered eBGP on P2P interfaces · no IP on fabric links · ECMP 64-way', timers: '1s / Hold 3s', note: 'GPU server loopbacks + storage subnets' })
-    protoRows.push({ proto: 'PFC / ECN / DSCP', domain: 'RoCEv2 QoS', config: 'PFC on priority 3 (DSCP 26) · ECN threshold 150 KB · DCQCN · lossless queues', timers: 'QoS map', note: 'All GPU and storage-facing ports on TOR' })
-  }
-
-  return { bgpRows, protoRows, ospfRows }
-}
-
 // ── Computed topology (Enterprise Upgrade D1) ────────────────────
 // Reflects the vPC/MLAG pairing (haPairInfo, A1-A3), FHRP gateways, and
 // multisite DCI route-targets (A7) that configgen.ts now derives from the
 // real BOM device list, so the design summary matches the generated configs.
-export interface MlagPairSummary { pairId: number; primary: string; secondary: string; domainId: string }
-export interface FhrpVipSummary  { pairId: number; vlan: string; name: string; vip: string; primary: string; secondary: string }
+export interface MlagPairSummary { pairId: number; primary: string; secondary: string; domainId: string; tech: string }
+export interface FhrpVipSummary  { pairId: number; proto: string; vlan: string; name: string; vip: string; primary: string; secondary: string }
 export interface DciSummary      { rtAsn: number; l2Rt: string; l3Rt: string; leaves: string[] }
 export interface ComputedTopology {
   mlagPairs: MlagPairSummary[]
@@ -183,7 +117,8 @@ export interface ComputedTopology {
   dci: DciSummary | null
 }
 
-export function genComputedTopology(useCase: string, devices: BOMDevice[], appTypes: AppType[]): ComputedTopology {
+export function genComputedTopology(useCase: string, devices: BOMDevice[], appTypes: AppType[], configs: Record<string, string> = {}): ComputedTopology {
+  const tech = (d: BOMDevice) => pairTech(configs[d.id] ?? '') ?? 'no shared link'
   const isFabric = useCase === 'dc' || useCase === 'multisite' || useCase === 'gpu' || useCase === 'multicloud' || useCase === 'aviatrix'
   const isCampus = useCase === 'campus'
 
@@ -198,13 +133,14 @@ export function genComputedTopology(useCase: string, devices: BOMDevice[], appTy
       const peer = leaves[idx + 1]
       if (!peer) return
       const { pairId, domainId } = haPairInfo(dev, idx)
-      mlagPairs.push({ pairId, primary: dev.hostname, secondary: peer.hostname, domainId })
+      mlagPairs.push({ pairId, primary: dev.hostname, secondary: peer.hostname, domainId, tech: tech(dev) })
     })
     if (useCase === 'multisite' && leaves.length > 0) {
+      const overlayPlan = fabricOverlay(useCase, devices, appTypes)
       dci = {
         rtAsn: DCI_RT_ASN,
-        l2Rt: `${DCI_RT_ASN}:10010`,
-        l3Rt: `${DCI_RT_ASN}:50000`,
+        l2Rt: overlayPlan.segments.map(g => `${DCI_RT_ASN}:${g.l2vni}`).join(', '),
+        l3Rt: overlayPlan.l3 ? `${DCI_RT_ASN}:50000` : 'not generated for this vendor',
         leaves: leaves.map(l => l.hostname),
       }
     }
@@ -218,10 +154,15 @@ export function genComputedTopology(useCase: string, devices: BOMDevice[], appTy
       const peer = dists[idx + 1]
       if (!peer) return
       const { pairId, domainId } = haPairInfo(dev, idx)
-      mlagPairs.push({ pairId, primary: dev.hostname, secondary: peer.hostname, domainId })
-      fhrpVips.push({ pairId, vlan: '10', name: 'DATA', vip: `10.10.${pairId - 1}.1`, primary: dev.hostname, secondary: peer.hostname })
-      if (hasVoice) {
-        fhrpVips.push({ pairId, vlan: '20', name: 'VOICE', vip: `10.20.${pairId - 1}.1`, primary: dev.hostname, secondary: peer.hostname })
+      mlagPairs.push({ pairId, primary: dev.hostname, secondary: peer.hostname, domainId, tech: tech(dev) })
+      const vips = [
+        // User subnets belong to the site; only the management VIP is fixed (AN7).
+        { v: CAMPUS_VLANS.data, vip: 'set on site' },
+        ...(hasVoice ? [{ v: CAMPUS_VLANS.voice, vip: 'set on site' }] : []),
+        { v: CAMPUS_VLANS.mgmt, vip: CAMPUS_VLANS.mgmt.vip },
+      ]
+      for (const { v, vip } of vips) {
+        fhrpVips.push({ pairId, proto: fhrpKind(configs[dev.id] ?? '') ?? 'FHRP', vlan: String(v.id), name: v.name, vip, primary: dev.hostname, secondary: peer.hostname })
       }
     })
   }
@@ -240,7 +181,7 @@ function downloadCsv(content: string, baseName: string) {
   URL.revokeObjectURL(url)
 }
 
-function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: number, numSites: number, underlayProtocol: string, overlayProtocols: string[], appTypes: AppType[]) {
+function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: number, numSites: number, appTypes: AppType[], bgpRows: BgpRow[]) {
   const sections: string[] = []
 
   // IP Plan
@@ -257,7 +198,6 @@ function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: num
   sections.push('')
 
   // BGP/Routing
-  const { bgpRows } = genRoutingData(useCase, underlayProtocol, overlayProtocols, devices)
   sections.push('BGP DESIGN')
   sections.push('Device,Layer,ASN,Role,Peers,Address Families')
   bgpRows.forEach(r => sections.push(`"${r.device}","${r.layer}","${r.asn}","${r.role}","${r.peers}","${r.af}"`))
@@ -276,6 +216,9 @@ function exportLLDCSV(useCase: string, devices: BOMDevice[], totalEndpoints: num
 }
 
 // ── Layer badge colors ───────────────────────────────────────────
+/** Cable runs shown in the Physical Links table. */
+const LINK_ROWS = 200
+
 const LAYER_BADGE: Record<string, string> = {
   spine: 'bg-blue-900/60 text-blue-300', leaf: 'bg-green-900/60 text-green-300',
   distribution: 'bg-cyan-900/60 text-cyan-300', access: 'bg-emerald-900/60 text-emerald-300',
@@ -293,251 +236,8 @@ const USE_CASE_LABELS: Record<string, string> = {
 }
 
 // ── Physical Links helpers (M-23) ────────────────────────────────
-interface CableRow {
-  from: string; to: string; port: string; speed: string
-  cableType: string; sfp: string; lengthM: string
-}
-
-function genPhysicalLinks(useCase: string, devices: BOMDevice[]): CableRow[] {
-  const rows: CableRow[] = []
-  const isDC     = useCase === 'dc' || useCase === 'multisite' || useCase === 'gpu'
-  const isCampus = useCase === 'campus'
-
-  const spines = devices.filter(d => d.subLayer === 'spine')
-  const leaves = devices.filter(d => d.subLayer === 'leaf')
-  const dists  = devices.filter(d => d.subLayer === 'distribution')
-  const access = devices.filter(d => d.subLayer === 'access')
-  const fws    = devices.filter(d => d.subLayer === 'firewall')
-
-  if (isDC) {
-    // Leaf-Spine links
-    const showLeaves = leaves.slice(0, 8)
-    showLeaves.forEach(leaf => {
-      spines.slice(0, 4).forEach((spine, si) => {
-        rows.push({
-          from: leaf.hostname,
-          to: spine.hostname,
-          port: `Eth1/${si + 49}`,
-          speed: '100G',
-          cableType: 'DAC / Fiber OM4',
-          sfp: 'QSFP-100G-SR4',
-          lengthM: '3m',
-        })
-      })
-    })
-    if (leaves.length > 8) {
-      rows.push({ from: `+${leaves.length - 8} more leaves`, to: 'all spines', port: 'Eth1/49–52', speed: '100G', cableType: 'DAC / OM4', sfp: 'QSFP-100G-SR4', lengthM: '3m' })
-    }
-
-    // Server-Leaf links (simulated servers)
-    const showLeaves2 = leaves.slice(0, 4)
-    showLeaves2.forEach(leaf => {
-      for (let sv = 1; sv <= 2; sv++) {
-        rows.push({
-          from: `${leaf.hostname.replace('LEAF', 'SRV')}-${String(sv).padStart(2, '0')}`,
-          to: leaf.hostname,
-          port: `Eth1/${sv}`,
-          speed: '25G / 10G',
-          cableType: 'Fiber OM3',
-          sfp: 'SFP-10G-SR',
-          lengthM: '10m',
-        })
-      }
-    })
-
-    // Firewall-Spine links
-    fws.forEach((fw, fi) => {
-      spines.slice(0, 2).forEach((spine, si) => {
-        rows.push({
-          from: fw.hostname,
-          to: spine.hostname,
-          port: `Eth1/${si + 1}`,
-          speed: '100G',
-          cableType: 'Fiber OS2',
-          sfp: 'QSFP-100G-LR4',
-          lengthM: `${(fi + 1) * 5}m`,
-        })
-      })
-    })
-  }
-
-  if (isCampus) {
-    // Access-Distribution links
-    const showAccess = access.slice(0, 8)
-    showAccess.forEach((acc, ai) => {
-      dists.slice(0, 2).forEach((dist, di) => {
-        rows.push({
-          from: acc.hostname,
-          to: dist.hostname,
-          port: `Gi0/${di + 1}`,
-          speed: '1G / 10G',
-          cableType: 'Cat6A (copper)',
-          sfp: 'SFP+ / RJ-45',
-          lengthM: `${50 + (ai % 3) * 30}m`,
-        })
-      })
-    })
-    if (access.length > 8) {
-      rows.push({ from: `+${access.length - 8} more access`, to: 'dist switches', port: 'Gi0/1–2', speed: '10G', cableType: 'Cat6A', sfp: 'SFP+ / RJ-45', lengthM: '≤100m' })
-    }
-
-    // Dist-Core (or dist-spine) links
-    dists.forEach((dist, di) => {
-      spines.slice(0, 2).forEach((sp, si) => {
-        rows.push({
-          from: dist.hostname,
-          to: sp.hostname,
-          port: `Te0/${si + 1}`,
-          speed: '40G',
-          cableType: 'Fiber OM4',
-          sfp: '40G QSFP+',
-          lengthM: `${(di + 1) * 20}m`,
-        })
-      })
-    })
-
-    // Firewall-Dist links
-    fws.forEach((fw, fi) => {
-      dists.slice(0, 2).forEach((dist, di) => {
-        rows.push({
-          from: fw.hostname,
-          to: dist.hostname,
-          port: `Gi0/${di + fi * 2}`,
-          speed: '10G',
-          cableType: 'Fiber OM3',
-          sfp: 'SFP-10G-SR',
-          lengthM: '5m',
-        })
-      })
-    })
-  }
-
-  return rows
-}
-
-// ── Mermaid Diagram helpers (M-25) ──────────────────────────────
-function genMermaidDiagram(useCase: string, devices: BOMDevice[], trafficPattern: string): string {
-  const isEW = trafficPattern === 'ew' || useCase === 'dc' || useCase === 'gpu'
-  const dir  = isEW ? 'graph LR' : 'graph TD'
-
-  const spines = devices.filter(d => d.subLayer === 'spine')
-  const leaves = devices.filter(d => d.subLayer === 'leaf')
-  const dists  = devices.filter(d => d.subLayer === 'distribution')
-  const access = devices.filter(d => d.subLayer === 'access')
-  const fws    = devices.filter(d => d.subLayer === 'firewall')
-  const wans   = devices.filter(d => d.subLayer === 'wan-edge')
-
-  const lines: string[] = [dir, '']
-
-  // Node definitions
-  if (fws.length > 0) {
-    lines.push('  %% Firewalls')
-    fws.forEach(d => lines.push(`  ${sanitizeId(d.hostname)}["🔥 ${d.hostname}\\n${d.model}"]`))
-    lines.push('')
-  }
-  if (spines.length > 0) {
-    lines.push('  %% Spines / Core')
-    spines.forEach(d => lines.push(`  ${sanitizeId(d.hostname)}["🔵 ${d.hostname}\\n${d.model}"]`))
-    lines.push('')
-  }
-  if (leaves.length > 0) {
-    const show = leaves.slice(0, 8)
-    lines.push('  %% Leaf / Distribution')
-    show.forEach(d => lines.push(`  ${sanitizeId(d.hostname)}["🟢 ${d.hostname}\\n${d.model}"]`))
-    if (leaves.length > 8) {
-      lines.push(`  LEAVES_MORE["… +${leaves.length - 8} more leaves"]`)
-    }
-    lines.push('')
-  }
-  if (dists.length > 0 && leaves.length === 0) {
-    lines.push('  %% Distribution')
-    dists.forEach(d => lines.push(`  ${sanitizeId(d.hostname)}["🔷 ${d.hostname}\\n${d.model}"]`))
-    lines.push('')
-  }
-  if (access.length > 0) {
-    const show = access.slice(0, 6)
-    lines.push('  %% Access')
-    show.forEach(d => lines.push(`  ${sanitizeId(d.hostname)}["🟡 ${d.hostname}\\n${d.model}"]`))
-    if (access.length > 6) {
-      lines.push(`  ACCESS_MORE["… +${access.length - 6} more access"]`)
-    }
-    lines.push('')
-  }
-  if (wans.length > 0) {
-    lines.push('  %% WAN Edge')
-    wans.forEach(d => lines.push(`  ${sanitizeId(d.hostname)}["🌐 ${d.hostname}\\n${d.model}"]`))
-    lines.push('')
-  }
-
-  // Virtual endpoint nodes
-  if (leaves.length > 0) {
-    lines.push('  SERVERS["💻 Servers / Endpoints"]')
-    lines.push('')
-  } else if (access.length > 0) {
-    lines.push('  ENDPOINTS["💻 Users / Endpoints"]')
-    lines.push('')
-  }
-
-  // Edges: FW → Spine
-  fws.forEach(fw => {
-    spines.forEach(sp => {
-      lines.push(`  ${sanitizeId(fw.hostname)} -->|100G| ${sanitizeId(sp.hostname)}`)
-    })
-  })
-
-  // Edges: Spine → Leaf
-  spines.forEach(sp => {
-    leaves.slice(0, 8).forEach(lf => {
-      lines.push(`  ${sanitizeId(sp.hostname)} -->|100G| ${sanitizeId(lf.hostname)}`)
-    })
-    if (leaves.length > 8) {
-      lines.push(`  ${sanitizeId(sp.hostname)} -->|100G| LEAVES_MORE`)
-    }
-  })
-
-  // Edges: Spine/Core → Dist (campus)
-  if (leaves.length === 0) {
-    spines.forEach(sp => {
-      dists.forEach(d => {
-        lines.push(`  ${sanitizeId(sp.hostname)} -->|40G| ${sanitizeId(d.hostname)}`)
-      })
-    })
-    dists.forEach(d => {
-      access.slice(0, 6).forEach(ac => {
-        lines.push(`  ${sanitizeId(d.hostname)} -->|10G| ${sanitizeId(ac.hostname)}`)
-      })
-      if (access.length > 6) lines.push(`  ${sanitizeId(d.hostname)} -->|10G| ACCESS_MORE`)
-    })
-    if (access.length > 0) {
-      access.slice(0, 6).forEach(ac => {
-        lines.push(`  ${sanitizeId(ac.hostname)} -->|1G| ENDPOINTS`)
-      })
-      if (access.length > 6) lines.push(`  ACCESS_MORE -->|1G| ENDPOINTS`)
-    }
-  } else {
-    // Leaf → Servers
-    leaves.slice(0, 8).forEach(lf => {
-      lines.push(`  ${sanitizeId(lf.hostname)} -->|25G| SERVERS`)
-    })
-    if (leaves.length > 8) lines.push(`  LEAVES_MORE -->|25G| SERVERS`)
-  }
-
-  // WAN edge → FW or Spine
-  wans.forEach(w => {
-    if (fws.length > 0) lines.push(`  ${sanitizeId(w.hostname)} -->|WAN| ${sanitizeId(fws[0].hostname)}`)
-    else if (spines.length > 0) lines.push(`  ${sanitizeId(w.hostname)} -->|WAN| ${sanitizeId(spines[0].hostname)}`)
-  })
-
-  return lines.join('\n')
-}
-
-function sanitizeId(hostname: string): string {
-  return hostname.replace(/[^a-zA-Z0-9_]/g, '_')
-}
-
 // ── Simulate helpers (M-26) ──────────────────────────────────────
 interface ReachabilityEntry { from: string; to: string; reachable: boolean; path: string }
-interface RoutePropRow { device: string; prefix: string; nextHop: string; protocol: string; metric: string }
 
 function getTopDevices(devices: BOMDevice[], n = 6): BOMDevice[] {
   // Priority order: firewall > spine > leaf > distribution > access > others
@@ -606,37 +306,10 @@ function genReachabilityMatrix(topDevices: BOMDevice[], failedId: string | null)
   return entries
 }
 
-function genRoutePropagation(devices: BOMDevice[], useCase: string, underlayProtocol: string): RoutePropRow[] {
-  const isDC = useCase === 'dc' || useCase === 'multisite' || useCase === 'gpu'
-  const spines = devices.filter(d => d.subLayer === 'spine')
-  const leaves = devices.filter(d => d.subLayer === 'leaf')
-  const rows: RoutePropRow[] = []
-
-  const samplePrefix = isDC ? '10.255.2.1/32' : '10.0.0.1/32'
-  const proto = isDC ? (underlayProtocol === 'isis' ? 'IS-IS' : 'eBGP') : 'OSPF'
-  const metric = isDC ? 'MED 0' : 'Cost 10'
-
-  if (leaves.length > 0) {
-    rows.push({ device: leaves[0].hostname, prefix: samplePrefix, nextHop: 'Connected', protocol: 'Direct', metric: '0' })
-    spines.slice(0, 2).forEach((sp, i) => {
-      rows.push({ device: sp.hostname, prefix: samplePrefix, nextHop: `10.100.0.${i * 2}`, protocol: proto, metric })
-    })
-    if (leaves.length > 1) {
-      rows.push({ device: leaves[1].hostname, prefix: samplePrefix, nextHop: spines[0]?.hostname ?? 'spine', protocol: proto, metric })
-    }
-  }
-
-  if (isDC) {
-    rows.push({ device: 'EVPN Control Plane', prefix: 'Type-5 route: ' + samplePrefix, nextHop: 'L3VNI 999000', protocol: 'BGP EVPN', metric: 'RT 65000:9000' })
-  }
-
-  return rows
-}
-
 // ── Summary helpers (M-27) ──────────────────────────────────────
 function buildSummaryText(
   useCase: string, scale: string, siteCode: string, numSites: number,
-  totalEndpoints: number, underlayProtocol: string, overlayProtocols: string[],
+  totalEndpoints: number, underlay: string, overlay: string,
   protoFeatures: string[], compliance: string[], devices: BOMDevice[], grandTotal: number,
   computedTopology: ComputedTopology
 ): string {
@@ -663,8 +336,8 @@ function buildSummaryText(
     `Endpoints   : ${totalEndpoints}`,
     '',
     '── TOPOLOGY ──',
-    `Underlay    : ${underlayProtocol.toUpperCase()}`,
-    `Overlay     : ${overlayProtocols.join(', ') || 'none'}`,
+    `Underlay    : ${underlay}`,
+    `Overlay     : ${overlay}`,
     `Features    : ${protoFeatures.length ? protoFeatures.join(', ') : 'none'}`,
     '',
     '── BOM SUMMARY ──',
@@ -674,8 +347,8 @@ function buildSummaryText(
     '',
     ...(computedTopology.mlagPairs.length > 0 || computedTopology.dci ? [
       '── COMPUTED TOPOLOGY (D1) ──',
-      ...computedTopology.mlagPairs.map(p => `  vPC/MLAG Pair #${p.pairId}  : ${p.primary} <-> ${p.secondary} (domain ${p.domainId})`),
-      ...computedTopology.fhrpVips.map(v => `  HSRP Vlan${v.vlan}/${v.name} VIP : ${v.vip}  (pair #${v.pairId}: ${v.primary}/${v.secondary})`),
+      ...computedTopology.mlagPairs.map(p => `  ${p.tech} pair #${p.pairId}  : ${p.primary} <-> ${p.secondary} (domain ${p.domainId})`),
+      ...computedTopology.fhrpVips.map(v => `  ${v.proto} Vlan${v.vlan}/${v.name} VIP : ${v.vip}  (pair #${v.pairId}: ${v.primary}/${v.secondary})`),
       ...(computedTopology.dci ? [
         `  EVPN DCI RTs (ASN ${computedTopology.dci.rtAsn}) : L2 ${computedTopology.dci.l2Rt} · L3 ${computedTopology.dci.l3Rt}`,
         `  DCI-stretched leaves : ${computedTopology.dci.leaves.join(', ')}`,
@@ -731,16 +404,23 @@ export function Step4NetworkDesign() {
   const vlans     = useMemo(() => genVLANs(useCase, generatedDevices, appTypes), [useCase, generatedDevices, appTypes])
   const vnis      = useMemo(() => genVNIs(useCase, generatedDevices, appTypes), [useCase, generatedDevices, appTypes])
   const isDC      = useCase === 'dc' || useCase === 'multisite'
-  const routing   = useMemo(() => genRoutingData(useCase, underlayProtocol, overlayProtocols, generatedDevices), [useCase, underlayProtocol, overlayProtocols, generatedDevices])
-
-  // M-23: Physical Links
-  const physicalLinks = useMemo(() => genPhysicalLinks(useCase, generatedDevices), [useCase, generatedDevices])
+  const configs   = useMemo(() => generateAllConfigs(generatedDevices, useCase, [], appTypes, protoFeatures), [generatedDevices, useCase, appTypes, protoFeatures])
+  const routing   = useMemo(() => routingDesign(generatedDevices, useCase, configs), [generatedDevices, useCase, configs])
+  // What the configs run, not what Step 2 selected.
+  const ran = (names: string[]) => routing.protoRows.filter(r => names.includes(r.proto)).map(r => r.proto).join(', ')
+  const underlay = ran(['IS-IS', 'OSPF']) || ran(['BGP']) || 'none configured'
+  const overlay  = ran(['EVPN', 'VXLAN', 'SD-WAN (OMP)']) || 'none'
 
   // G-A14: Cabling for Rack & Cable tab
   const cablingData = useMemo(() => buildCabling(generatedDevices, linkDistances), [generatedDevices, linkDistances])
 
+  // M-23: Physical Links — the cable plan the rack schedule and NetBox export use
+  const physicalLinks = useMemo(
+    () => physicalLinkRows(generatedDevices, cablingData, buildOptics(generatedDevices, linkDistances), useCase),
+    [generatedDevices, cablingData, linkDistances, useCase])
+
   // M-25: Mermaid Diagram
-  const mermaidCode = useMemo(() => genMermaidDiagram(useCase, generatedDevices, trafficPattern), [useCase, generatedDevices, trafficPattern])
+  const mermaidCode = useMemo(() => mermaidDiagram(generatedDevices, cablingData, useCase), [generatedDevices, cablingData, useCase])
 
   // M-26: Simulate
   const topDevices = useMemo(() => getTopDevices(generatedDevices, 6), [generatedDevices])
@@ -750,12 +430,12 @@ export function Step4NetworkDesign() {
     [failedDevice, generatedDevices, useCase]
   )
   const reachMatrix = useMemo(() => genReachabilityMatrix(topDevices, failedDeviceId), [topDevices, failedDeviceId])
-  const routeProp   = useMemo(() => genRoutePropagation(generatedDevices, useCase, underlayProtocol), [generatedDevices, useCase, underlayProtocol])
+  const routeProp   = useMemo(() => routePropagation(generatedDevices, useCase, configs), [generatedDevices, useCase, configs])
 
   // D1: Computed topology — vPC/MLAG pairs, FHRP gateways, multisite DCI route-targets
   const computedTopology = useMemo(
-    () => genComputedTopology(useCase, generatedDevices, appTypes),
-    [useCase, generatedDevices, appTypes]
+    () => genComputedTopology(useCase, generatedDevices, appTypes, configs),
+    [useCase, generatedDevices, appTypes, configs]
   )
 
   // G-A13: 3-year TCO model (capex + power + support + rack/colo)
@@ -771,8 +451,8 @@ export function Step4NetworkDesign() {
 
   // M-27: Summary
   const summaryText = useMemo(
-    () => buildSummaryText(useCase, scale, siteCode, numSites, totalEndpoints, underlayProtocol, overlayProtocols, protoFeatures, compliance, generatedDevices, grandTotal, computedTopology),
-    [useCase, scale, siteCode, numSites, totalEndpoints, underlayProtocol, overlayProtocols, protoFeatures, compliance, generatedDevices, grandTotal, computedTopology]
+    () => buildSummaryText(useCase, scale, siteCode, numSites, totalEndpoints, underlay, overlay, protoFeatures, compliance, generatedDevices, grandTotal, computedTopology),
+    [useCase, scale, siteCode, numSites, totalEndpoints, underlay, overlay, protoFeatures, compliance, generatedDevices, grandTotal, computedTopology]
   )
 
   function handleExportSVG() {
@@ -800,7 +480,7 @@ export function Step4NetworkDesign() {
   }
 
   function handleExportCSV() {
-    exportLLDCSV(useCase, generatedDevices, totalEndpoints, numSites, underlayProtocol, overlayProtocols, appTypes)
+    exportLLDCSV(useCase, generatedDevices, totalEndpoints, numSites, appTypes, routing.bgpRows)
   }
 
   const thCls = 'px-4 py-2 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider'
@@ -1016,8 +696,8 @@ export function Step4NetworkDesign() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-white/10 bg-white/5">
-                    {['Device', 'Layer', 'Interface', 'IP Address', 'Prefix', 'Purpose'].map(h => (
-                      <th key={h} className={thCls}>{h}</th>
+                    {['Device', 'Layer', 'Interface', 'IP Address', 'Prefix', 'Purpose'].map((h, hi) => (
+                      <th key={hi} className={thCls}>{h}</th>
                     ))}
                   </tr>
                 </thead>
@@ -1050,8 +730,8 @@ export function Step4NetworkDesign() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-white/10 bg-white/5">
-                    {['VLAN ID', 'Name', 'Subnet', 'Gateway', 'DHCP Range', 'Purpose', 'Layer'].map(h => (
-                      <th key={h} className={thCls}>{h}</th>
+                    {['VLAN ID', 'Name', 'Subnet', 'Gateway', 'DHCP Range', 'Purpose', 'Layer'].map((h, hi) => (
+                      <th key={hi} className={thCls}>{h}</th>
                     ))}
                   </tr>
                 </thead>
@@ -1081,8 +761,8 @@ export function Step4NetworkDesign() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['VNI', 'VLAN', 'Type', 'VRF', 'IRB / Anycast GW', 'Route-Target'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['VNI', 'VLAN', 'Type', 'VRF', 'IRB / Anycast GW', 'Route-Target'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1114,14 +794,14 @@ export function Step4NetworkDesign() {
           <Card>
             <h3 className="text-sm font-semibold text-gray-300 mb-3">BGP Peer Design</h3>
             {routing.bgpRows.length === 0 ? (
-              <p className="text-sm text-gray-500">BGP not selected as underlay — see protocol summary below.</p>
+              <p className="text-sm text-gray-500">No device in this design runs BGP — see the protocol summary below.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['Device', 'Layer', 'ASN', 'BGP Role', 'Peers', 'Address Families'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['Device', 'Layer', 'ASN', 'BGP Role', 'Peers', 'Address Families'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1150,8 +830,8 @@ export function Step4NetworkDesign() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['Protocol', 'Domain', 'Configuration', 'Timers', 'Notes'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['Protocol', 'Domain', 'Configuration', 'Timers', 'Notes'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1179,8 +859,8 @@ export function Step4NetworkDesign() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['Area', 'Devices', 'Type', 'Auth', 'Timers', 'Notes'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['Area', 'Devices', 'Type', 'Auth', 'Timers', 'Notes'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1212,28 +892,29 @@ export function Step4NetworkDesign() {
               <span className="text-xs text-gray-500">{physicalLinks.length} cable runs</span>
             </div>
             {physicalLinks.length === 0 ? (
-              <p className="text-sm text-gray-500 py-4 text-center">No physical links generated for this use case. Select a DC or Campus use case.</p>
+              <p className="text-sm text-gray-500 py-4 text-center">This design has no physical cabling.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['From Device', 'To Device', 'Port', 'Speed', 'Cable Type', 'SFP / QSFP', 'Length'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['From', 'Port', 'To', 'Port', 'Speed', 'Cable Type', 'Optic', 'Length'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {physicalLinks.map((r, i) => (
+                    {physicalLinks.slice(0, LINK_ROWS).map((r, i) => (
                       <tr key={i} className="border-b border-white/5 hover:bg-white/[0.02]">
                         <td className={`${tdCls} font-semibold text-gray-100 font-mono text-xs`}>{r.from}</td>
+                        <td className={`${tdCls} font-mono text-xs ${r.configured ? 'text-blue-300' : 'text-amber-300'}`}>{r.fromPort}</td>
                         <td className={`${tdCls} font-semibold text-gray-100 font-mono text-xs`}>{r.to}</td>
-                        <td className={`${tdCls} font-mono text-xs text-blue-300`}>{r.port}</td>
+                        <td className={`${tdCls} font-mono text-xs ${r.configured ? 'text-blue-300' : 'text-amber-300'}`}>{r.toPort}</td>
                         <td className={tdCls}>
                           <span className="px-2 py-0.5 rounded text-xs font-bold bg-purple-900/50 text-purple-300">{r.speed}</span>
                         </td>
                         <td className={`${tdCls} text-gray-300 text-xs`}>{r.cableType}</td>
-                        <td className={`${tdCls} font-mono text-xs text-green-400`}>{r.sfp}</td>
+                        <td className={`${tdCls} font-mono text-xs text-green-400`}>{r.optic}</td>
                         <td className={`${tdCls} font-mono text-xs text-orange-400`}>{r.lengthM}</td>
                       </tr>
                     ))}
@@ -1242,14 +923,10 @@ export function Step4NetworkDesign() {
               </div>
             )}
           </Card>
-          <div className="rounded-xl border border-white/10 bg-blue-950/20 p-4 text-xs text-blue-300 space-y-1">
-            <div className="font-semibold mb-2">Cable Type Guide</div>
-            <div>• <span className="text-white">QSFP-100G-SR4</span> — 100G multi-mode OM4 fiber, up to 100m (leaf-spine links)</div>
-            <div>• <span className="text-white">SFP-10G-SR</span> — 10G multi-mode OM3 fiber, up to 300m (server-leaf links)</div>
-            <div>• <span className="text-white">40G QSFP+</span> — 40G multi-mode OM4 fiber (dist-core campus links)</div>
-            <div>• <span className="text-white">Cat6A</span> — copper 10GbE, up to 100m (access-distribution campus)</div>
-            <div>• <span className="text-white">QSFP-100G-LR4</span> — 100G single-mode OS2 fiber, up to 10km (FW-spine, inter-DC)</div>
-          </div>
+          <p className="text-xs text-gray-500">
+            {physicalLinks.length > LINK_ROWS && `Showing the first ${LINK_ROWS} of ${physicalLinks.length} runs; the NetBox cables CSV on the IP Plan tab has all of them. `}
+            Amber ports: at least one end is not set by the generated configs — confirm it on site.
+          </p>
         </div>
       )}
 
@@ -1430,8 +1107,8 @@ export function Step4NetworkDesign() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['Device', 'Prefix', 'Next-Hop', 'Protocol', 'Metric'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['Device', 'Prefix', 'Next-Hop', 'Protocol', 'Metric'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1496,8 +1173,8 @@ export function Step4NetworkDesign() {
                 <div className="text-xs font-bold text-purple-400 uppercase tracking-wider mb-3">Topology</div>
                 <div className="space-y-2">
                   {[
-                    ['Underlay', underlayProtocol.toUpperCase()],
-                    ['Overlay', overlayProtocols.join(', ') || 'none'],
+                    ['Underlay', underlay],
+                    ['Overlay', overlay],
                     ['Features', protoFeatures.length ? protoFeatures.join(', ') : 'none'],
                     ['Redundancy', redundancyModel],
                     ['Traffic Pattern', trafficPattern],
@@ -1518,8 +1195,8 @@ export function Step4NetworkDesign() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['Layer', 'Model', 'Count', 'Unit Price', 'Total'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['Layer', 'Model', 'Count', 'Unit Price', 'Total'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1552,8 +1229,8 @@ export function Step4NetworkDesign() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-white/10 bg-white/5">
-                      {['Category', 'Basis', '3-Year Cost'].map(h => (
-                        <th key={h} className={thCls}>{h}</th>
+                      {['Category', 'Basis', '3-Year Cost'].map((h, hi) => (
+                        <th key={hi} className={thCls}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -1603,8 +1280,8 @@ export function Step4NetworkDesign() {
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-white/10 bg-white/5">
-                          {['vPC/MLAG Pair', 'Primary', 'Secondary', 'Domain ID'].map(h => (
-                            <th key={h} className={thCls}>{h}</th>
+                          {['Device Pair', 'Paired By', 'Primary', 'Secondary', 'Domain ID'].map((h, hi) => (
+                            <th key={hi} className={thCls}>{h}</th>
                           ))}
                         </tr>
                       </thead>
@@ -1612,6 +1289,7 @@ export function Step4NetworkDesign() {
                         {computedTopology.mlagPairs.map(p => (
                           <tr key={p.pairId} className="border-b border-white/5">
                             <td className={`${tdCls} font-bold text-orange-400`}>#{p.pairId}</td>
+                            <td className={`${tdCls} text-gray-300`}>{p.tech}</td>
                             <td className={`${tdCls} font-mono text-xs text-gray-200`}>{p.primary}</td>
                             <td className={`${tdCls} font-mono text-xs text-gray-200`}>{p.secondary}</td>
                             <td className={`${tdCls} font-mono text-xs text-gray-500`}>{p.domainId}</td>
@@ -1626,15 +1304,15 @@ export function Step4NetworkDesign() {
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-white/10 bg-white/5">
-                          {['FHRP Gateway', 'Pair', 'VIP', 'Active', 'Standby'].map(h => (
-                            <th key={h} className={thCls}>{h}</th>
+                          {['FHRP Gateway', 'Pair', 'VIP', 'Active', 'Standby'].map((h, hi) => (
+                            <th key={hi} className={thCls}>{h}</th>
                           ))}
                         </tr>
                       </thead>
                       <tbody>
                         {computedTopology.fhrpVips.map(v => (
                           <tr key={`${v.pairId}-${v.vlan}`} className="border-b border-white/5">
-                            <td className={`${tdCls} font-semibold text-gray-100`}>HSRP Vlan{v.vlan}/{v.name}</td>
+                            <td className={`${tdCls} font-semibold text-gray-100`}>{v.proto} Vlan{v.vlan}/{v.name}</td>
                             <td className={`${tdCls} font-bold text-orange-400`}>#{v.pairId}</td>
                             <td className={`${tdCls} font-mono text-xs text-blue-400`}>{v.vip}</td>
                             <td className={`${tdCls} font-mono text-xs text-gray-200`}>{v.primary}</td>
@@ -1698,8 +1376,8 @@ export function Step4NetworkDesign() {
                       <tr className="border-b border-white/10 bg-white/5">
                         {['Year', 'Endpoints', 'Port Capacity', 'Leaf Util %',
                           ...(capacityPlan.hasBandwidthModel ? ['Offered Load', `Oversub (target ${capacityPlan.oversubTarget}:1)`] : []),
-                          'Status'].map(h => (
-                          <th key={h} className="px-4 py-2 text-left text-xs font-semibold text-gray-400 uppercase">{h}</th>
+                          'Status'].map((h, hi) => (
+                          <th key={hi} className="px-4 py-2 text-left text-xs font-semibold text-gray-400 uppercase">{h}</th>
                         ))}
                       </tr>
                     </thead>
@@ -2192,7 +1870,7 @@ export function Step4NetworkDesign() {
             ))}
           </div>
           <div className="space-y-2">
-            {[['Underlay', underlayProtocol.toUpperCase()], ['Overlay', overlayProtocols.join(', ') || '—'], ['Endpoints', String(totalEndpoints || 0)], ['Sites', String(numSites)]].map(([k,v]) => (
+            {[['Underlay', underlay], ['Overlay', overlay], ['Endpoints', String(totalEndpoints || 0)], ['Sites', String(numSites)]].map(([k,v]) => (
               <div key={k} className="flex justify-between"><span className="text-gray-500">{k}</span><span className="text-gray-200 font-mono text-xs">{v}</span></div>
             ))}
           </div>
