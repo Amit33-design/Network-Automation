@@ -371,7 +371,7 @@ const DEVICE_ICONS: Record<string, IconCmp> = {
   spine: IconSpine, 'gpu-spine': IconSpine, 'super-spine': IconSpine,
   leaf: IconLeaf, 'gpu-tor': IconLeaf, tor: IconLeaf,
   access: IconSwitch, distribution: IconSwitch, core: IconSwitch,
-  'wan-edge': IconRouter, 'oran-midhaul': IconRouter, router: IconRouter,
+  'wan-edge': IconRouter, 'site-switch': IconSwitch, 'oran-midhaul': IconRouter, router: IconRouter,
   // HLD layer names
   'corp-fw': IconFirewall, 'edge-fw': IconFirewall, internet: IconGlobe, host: IconServer, gpu: IconGpu, lb: IconServer,
   firewall: IconFirewall, 'perimeter-fw': IconFirewall, 'internet-edge': IconRouter, 'load-balancer': IconServer,

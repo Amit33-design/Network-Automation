@@ -35,7 +35,8 @@ describe('buildDeviceList scale scaling', () => {
 
   it('aviatrix uses Aviatrix vendor products', () => {
     const devices = buildDeviceList({ useCase: 'aviatrix', scale: 'small', siteCode: 'T' })
-    expect(devices.every(d => d.vendor === 'Aviatrix')).toBe(true)
+    expect(devices.filter(d => d.subLayer.startsWith('cloud-')).every(d => d.vendor === 'Aviatrix')).toBe(true)
+    expect(devices.some(d => d.subLayer.startsWith('cloud-'))).toBe(true)
   })
 
   it('medium dc includes firewalls', () => {

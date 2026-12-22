@@ -13,6 +13,7 @@
 
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { applyPolicies } from '@/lib/policies'
+import { siteLan, sitePortMap, siteSwitchConfig, siteView, type SiteLan } from '@/lib/branch'
 import { firewallEdge, LB_ADDR, PERIMETER_VLANS, perimeterConfig, perimeterPortMap, perimeterView } from '@/lib/perimeter'
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
@@ -865,12 +866,15 @@ export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], use
       const a = sdwanAddressing(dev, allDevices, tierIdx)
       const v = isViptelaOs(dev)
       out.push({ name: 'system-ip', ip: `${a.sysIp}/32`, kind: 'loopback' })
-      out.push({ name: v ? 'ge0/0 (biz-internet)' : 'GigabitEthernet0/0/0 (INET)', ip: `${a.wanIp}/30`, kind: 'fabric' })
-      out.push({ name: v ? 'ge0/2 (VPN 1 LAN)' : 'GigabitEthernet0/0/2 (VRF 1 LAN)', ip: `${a.lanIp}/24`, kind: 'handoff' })
-      out.push({ name: v ? 'ge0/3 (VPN 2 guest)' : 'GigabitEthernet0/0/3 (VRF 2 guest)', ip: `${a.guestIp}/24`, kind: 'handoff' })
+      out.push({ name: v ? 'ge0/0' : 'GigabitEthernet0/0/0', ip: `${a.wanIp}/30`, kind: 'fabric' })
+      out.push({ name: v ? 'ge0/2' : 'GigabitEthernet0/0/2', ip: `${a.lanIp}/24`, kind: 'handoff' })
+      out.push({ name: v ? 'ge0/3' : 'GigabitEthernet0/0/3', ip: `${a.guestIp}/24`, kind: 'handoff' })
     } else {
       out.push({ name: dev.vendor === 'Juniper' ? 'lo0.0' : 'Loopback0', ip: `${wanLoopbackIp(dev, allDevices, tierIdx)}/32`, kind: 'loopback' })
     }
+    out.push(...siteView(dev, allDevices))
+  } else if (dev.subLayer === 'site-switch') {
+    out.push(...siteView(dev, allDevices))
   } else if (dev.subLayer.startsWith('oran-')) {
     // AO4: O-RAN elements, from the AD1 allocators their configs use.
     const ofTier = (l: string) => allDevices.filter(d => d.subLayer === l)
@@ -994,7 +998,7 @@ export function firewallMemberPort(fw: BOMDevice, allDevices: BOMDevice[], i: nu
 export interface PortPair {
   a: PortEnd
   b: PortEnd
-  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob'
+  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob' | 'site'
 }
 /**
  * One end of a cabled pair. `unconfigured` marks an end the config engine
@@ -1130,7 +1134,7 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
       })
     }
   }
-  out.push(...perimeterPortMap(allDevices, useCase))
+  out.push(...perimeterPortMap(allDevices, useCase), ...sitePortMap(allDevices))
   return out
 }
 
@@ -1397,7 +1401,9 @@ export const ADDRESS_PLAN: AddressRange[] = [
   { label: 'FIREWALL HANDOFF',   prefix: '10.98.0.0/16',  purpose: '/29 per switch × firewall HA cluster: switch SVI .1, floating firewall .2, standby .3 (AN10)' },
   { label: 'P2P FABRIC LINKS',   prefix: '10.99.0.0/16',  purpose: '/31 per leaf↔spine link, flat index (Z7); in a campus, per distribution↔core link (AQ14)' },
   { label: 'ROLE OVERFLOW',      prefix: '10.128.0.0/14', purpose: 'Reserved — loopbacks past the 254th device of a role (Z7). Do NOT allocate.' },
-  { label: 'SD-WAN SERVICE VPN', prefix: '10.101.0.0/16', purpose: 'Per-site LAN (10.101.<site>.x) and guest (10.101.<128+site>.x) on an SD-WAN edge',
+  { label: 'SITE LAN', prefix: '10.100.0.0/14', purpose: 'LAN of each WAN site, one /24 per site from 10.101.0.0',
+    useCases: ['wan', 'multisite', 'multicloud', 'aviatrix'] },
+  { label: 'SITE GUEST', prefix: '10.104.0.0/14', purpose: 'Guest and IoT segment of each SD-WAN site, one /24 per site',
     useCases: ['wan', 'multisite', 'multicloud', 'aviatrix'] },
   { label: 'O-RAN F1 / eCPRI',   prefix: '10.240.0.0/14', purpose: 'CU F1-C/F1-U (.240.x), DU F1-C/F1-U (.241.x), RU fronthaul (.242.x), RU + switch mgmt (.243.x) (AD1)',
     useCases: ['oran'] },
@@ -3608,6 +3614,8 @@ ${paloAltoHaBlock(dev, allDevices, insideIfs)}`
 
 function iosxeWanConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
   const lo0 = wanLoopbackIp(dev, allDevices, idx)
+  const site = siteLan(dev, allDevices)
+  const prefix = site ? `${site.lan.net} mask 255.255.255.0` : '<CHANGE-ME-advertised-prefix>'
   return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
 ! Role   : WAN Edge Router
@@ -3642,8 +3650,14 @@ interface GigabitEthernet0/0/0
   no shutdown
 !
 interface GigabitEthernet0/0/1
-  description LAN-DOWNLINK-TO-CORE
-  ip address <CHANGE-ME-lan-ip> <CHANGE-ME-lan-mask>
+${site ? `  description SITE-LAN to ${site.sw.hostname}
+  ip address ${site.lan.ip} 255.255.255.0
+  standby version 2
+  standby 10 ip ${site.lan.vip}
+  standby 10 priority ${site.member === 0 ? 110 : 100}
+  standby 10 preempt
+  standby 10 authentication md5 key-string <CHANGE-ME-hsrp-key>` : `  description LAN-DOWNLINK-TO-CORE
+  ip address <CHANGE-ME-lan-ip> <CHANGE-ME-lan-mask>`}
   ip ospf 1 area 0
   no shutdown
 !
@@ -3661,9 +3675,9 @@ router bgp <CHANGE-ME-local-asn>
     neighbor <CHANGE-ME-sp-peer-ip> activate
     neighbor <CHANGE-ME-sp-peer-ip> prefix-list PL-OUT out
     neighbor <CHANGE-ME-sp-peer-ip> prefix-list PL-IN  in
-    network <CHANGE-ME-advertised-prefix>
+    network ${prefix}
 !
-ip prefix-list PL-OUT seq 10 permit <CHANGE-ME-advertised-prefix>
+ip prefix-list PL-OUT seq 10 permit ${site ? `${site.lan.net}/24` : '<CHANGE-ME-advertised-prefix>'}
 ip prefix-list PL-IN  seq 5  permit 0.0.0.0/0
 ip prefix-list PL-IN  seq 99 deny   0.0.0.0/0 le 32
 !
@@ -7705,6 +7719,21 @@ function juniperWanConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] =
   // fabric devices preceded the router; tier-scoped from 65200 instead.
   const asn = 65200 + roleIndex(dev, allDevices, idx)
 
+  const site = siteLan(dev, allDevices)
+  const lan = site ? `# ── SITE LAN ────────────────────────────────────────────────────────────
+# SFP+ port at 1G with a copper SFP. The site's two routers share ${site.lan.vip}.
+set interfaces ${site.lan.routerIf} description "SITE-LAN to ${site.sw.hostname}"
+set interfaces ${site.lan.routerIf} gigether-options speed 1g
+set interfaces ${site.lan.routerIf} unit 0 family inet address ${site.lan.ip}/24 vrrp-group 10 virtual-address ${site.lan.vip}
+set interfaces ${site.lan.routerIf} unit 0 family inet address ${site.lan.ip}/24 vrrp-group 10 priority ${site.member === 0 ? 110 : 100}
+set interfaces ${site.lan.routerIf} unit 0 family inet address ${site.lan.ip}/24 vrrp-group 10 accept-data
+set protocols ospf area 0.0.0.0 interface ${site.lan.routerIf}.0 passive
+# Without an export policy the provider never learns the site's prefix.
+set policy-options policy-statement ADVERTISE-SITE term LAN from route-filter ${site.lan.net}/24 exact
+set policy-options policy-statement ADVERTISE-SITE term LAN then accept
+set policy-options policy-statement ADVERTISE-SITE term REST then reject
+#
+` : ''
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}
 # Role   : WAN Edge Router
@@ -7748,7 +7777,7 @@ set interfaces et-0/0/1 description "WAN-UPLINK-SECONDARY"
 set interfaces et-0/0/1 unit 0 family inet address <CHANGE-ME-wan-secondary-ip>/30
 set interfaces et-0/0/1 unit 0 family mpls
 !
-# ── OSPF UNDERLAY ────────────────────────────────────────────────────────
+${lan}# ── OSPF UNDERLAY ────────────────────────────────────────────────────────
 set protocols ospf area 0.0.0.0 interface lo0.0 passive
 set protocols ospf area 0.0.0.0 interface et-0/0/0.0 interface-type p2p
 set protocols ospf area 0.0.0.0 interface et-0/0/1.0 interface-type p2p
@@ -7760,7 +7789,7 @@ set protocols bgp group WAN-PEERS neighbor <CHANGE-ME-peer-ip-1> peer-as <CHANGE
 set protocols bgp group WAN-PEERS neighbor <CHANGE-ME-peer-ip-2> peer-as <CHANGE-ME-peer-asn>
 set protocols bgp group WAN-PEERS family inet unicast
 set protocols bgp group WAN-PEERS multipath
-set protocols bgp group WAN-PEERS bfd-liveness-detection minimum-interval 300
+${site ? 'set protocols bgp group WAN-PEERS export ADVERTISE-SITE\n' : ''}set protocols bgp group WAN-PEERS bfd-liveness-detection minimum-interval 300
 !
 # ── MPLS / LDP ───────────────────────────────────────────────────────────
 set protocols mpls interface et-0/0/0.0
@@ -7980,6 +8009,8 @@ export interface SdWanCtx {
   wanGw: string
   lanIp: string
   guestIp: string
+  /** Set when the site has access switches behind the router pair (AQ17). */
+  site?: SiteLan
 }
 
 /** Site identity + addressing of an SD-WAN edge, shared by the config and the LLD (AO4). */
@@ -8001,17 +8032,45 @@ export function sdwanAddressing(dev: BOMDevice, allDevices: BOMDevice[], idx = 0
     sysIp: ipAdd('10.10.101.0', siteOrd * 256 + member + 1),
     wanIp: ipAdd('203.0.113.0', tierIdx * 4 + 1),
     wanGw: ipAdd('203.0.113.0', tierIdx * 4 + 2),
-    // A /24 per site inside 10.101.0.0/16, guest in the upper half — the old
-    // stride was a whole /16 PER SITE, so an 8-site design reached 10.108.x
-    // and straight through the reserved overflow supernet (AF3).
+    // A /24 per site from 10.101.0.0, guest from 10.104.0.0. The old stride
+    // was a whole /16 PER SITE, so an 8-site design reached 10.108.x and ran
+    // through the reserved overflow supernet (AF3); guest then started at
+    // 10.101.128.0, which site 129's LAN also used (AQ17).
     lanIp: ipAdd('10.101.0.0', siteOrd * 256 + member + 1),
-    guestIp: ipAdd('10.101.128.0', siteOrd * 256 + member + 1),
+    guestIp: ipAdd('10.104.0.0', siteOrd * 256 + member + 1),
   }
 }
 
 function sdwanEdgeConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
-  const ctx = sdwanAddressing(dev, allDevices, idx)
+  const ctx = { ...sdwanAddressing(dev, allDevices, idx), site: siteLan(dev, allDevices) }
   return isViptelaOs(dev) ? sdwanVedgeConfig(ctx) : sdwanCedgeConfig(ctx)
+}
+
+/**
+ * Shared gateway of a dual-router site. The pair used to hold two addresses
+ * and no gateway, so a host could only ever point at one router. Losing the
+ * overlay moves the gateway to the other router.
+ */
+function cedgeVrrp(s: SiteLan | undefined, seg: 'lan' | 'guest'): string {
+  const vip = s?.[seg]?.vip
+  if (!s || !vip) return ''
+  return `
+ vrrp ${seg === 'lan' ? 10 : 20} address-family ipv4
+  vrrpv2
+  address ${vip} primary
+  priority ${s.member === 0 ? 110 : 100}
+  track omp shutdown
+  exit-vrrp`
+}
+function vedgeVrrp(s: SiteLan | undefined, seg: 'lan' | 'guest'): string {
+  const vip = s?.[seg]?.vip
+  if (!s || !vip) return ''
+  return `
+    vrrp ${seg === 'lan' ? 10 : 20}
+      priority ${s.member === 0 ? 110 : 100}
+      track-omp
+      ipv4 ${vip}
+    !`
 }
 
 /** Cisco IOS-XE SD-WAN (cEdge) — ASR 1000, Catalyst 8000, ISR 1000/4000. */
@@ -8102,13 +8161,13 @@ ip route vrf Mgmt-intf 0.0.0.0 0.0.0.0 <CHANGE-ME-mgmt-gw>
 interface GigabitEthernet0/0/2
  description LAN-INTERFACE
  vrf forwarding 1
- ip address ${lanIp} 255.255.255.0
+ ip address ${lanIp} 255.255.255.0${cedgeVrrp(c.site, 'lan')}
  no shutdown
 !
 interface GigabitEthernet0/0/3
  description GUEST-SEGMENT
  vrf forwarding 2
- ip address ${guestIp} 255.255.255.0
+ ip address ${guestIp} 255.255.255.0${cedgeVrrp(c.site, 'guest')}
  no shutdown
 !
 ! ── SD-WAN OVERLAY ──────────────────────────────────────────────────────────
@@ -8386,7 +8445,7 @@ vpn 1
   name CORPORATE-LAN
   interface ge0/2
     description LAN-INTERFACE
-    ip address ${lanIp}/24
+    ip address ${lanIp}/24${vedgeVrrp(c.site, 'lan')}
     no shutdown
   !
   ip route 0.0.0.0/0 vpn 0
@@ -8398,7 +8457,7 @@ vpn 2
   name GUEST-IOT
   interface ge0/3
     description GUEST-SEGMENT
-    ip address ${guestIp}/24
+    ip address ${guestIp}/24${vedgeVrrp(c.site, 'guest')}
     no shutdown
   !
   ip route 0.0.0.0/0 vpn 0
@@ -9413,7 +9472,7 @@ export function needsLosslessFabric(useCase: UseCase | '', appTypes: readonly Ap
 
 export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '' = '', appTypes: AppType[] = [], allDevices: BOMDevice[] = [], protoFeatures: string[] = []): string {
   if (NON_NETWORK_LAYERS.has(dev.subLayer)) return ''
-  const service = perimeterConfig(dev, allDevices, useCase)
+  const service = perimeterConfig(dev, allDevices, useCase) ?? siteSwitchConfig(dev, allDevices)
   if (service !== undefined) return service
   const v = dev.vendor
   const l = dev.subLayer === 'perimeter-fw' ? 'firewall' : dev.subLayer
