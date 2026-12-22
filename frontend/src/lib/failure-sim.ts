@@ -89,10 +89,10 @@ export function failureImpact(failed: BOMDevice, devices: BOMDevice[], graph: Ca
   if (failed.subLayer === 'firewall' || failed.subLayer === 'perimeter-fw') {
     partner = clusterOf(failed, devices)?.cluster.members.find(f => f.id !== failed.id)?.hostname
   } else if (['core', 'wlc', 'internet-edge', 'dmz-switch', 'load-balancer'].includes(failed.subLayer)) {
-    partner = devices.find(d => d.subLayer === failed.subLayer && d.id !== failed.id)?.hostname
+    partner = devices.find(d => d.site === failed.site && d.subLayer === failed.subLayer && d.id !== failed.id)?.hostname
   } else if (failed.subLayer === 'leaf' || failed.subLayer === 'distribution') {
     const pair = (d: BOMDevice) => haPairInfo(d, roleIndex(d, devices, 0)).pairId
-    partner = devices.find(d => d.subLayer === failed.subLayer && d.id !== failed.id && pair(d) === pair(failed))?.hostname
+    partner = devices.find(d => d.site === failed.site && d.subLayer === failed.subLayer && d.id !== failed.id && pair(d) === pair(failed))?.hostname
   }
 
   const bfd = bfdTimers(cfg), bgp = bgpTimers(cfg)

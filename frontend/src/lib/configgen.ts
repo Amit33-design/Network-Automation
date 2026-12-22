@@ -13,6 +13,8 @@
 
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { applyPolicies } from '@/lib/policies'
+import { dciConfig, dciPortCount, dciPortMap, dciView, isDciRouter } from '@/lib/dci'
+import { readdress, readdressAll, siteGroups, siteScope } from '@/lib/site-plan'
 import { siteLan, sitePortMap, siteSwitchConfig, siteView, type SiteLan } from '@/lib/branch'
 import { firewallEdge, LB_ADDR, PERIMETER_VLANS, perimeterConfig, perimeterPortMap, perimeterView } from '@/lib/perimeter'
 
@@ -397,7 +399,7 @@ ip prefix-list LOOPBACKS seq 10 permit 10.254.0.0/16 ge 32
  */
 export function roleIndex(dev: BOMDevice, allDevices: BOMDevice[], fallback: number): number {
   if (!allDevices.length) return fallback
-  const i = allDevices.filter(d => d.subLayer === dev.subLayer).findIndex(d => d.id === dev.id)
+  const i = siteScope(dev, allDevices).filter(d => d.subLayer === dev.subLayer).findIndex(d => d.id === dev.id)
   return i >= 0 ? i : fallback
 }
 
@@ -479,6 +481,7 @@ interface FabricLink {
 }
 
 function closFabricLinks(role: 'spine' | 'leaf', dev: BOMDevice, allDevices: BOMDevice[]): FabricLink[] {
+  allDevices = siteScope(dev, allDevices)
   const spines = allDevices.filter(d => d.subLayer === 'spine')
   const leaves = allDevices.filter(d => d.subLayer === 'leaf')
   const spineCount = spines.length || 2
@@ -640,6 +643,8 @@ function renderAristaFabricLinks(role: 'spine' | 'leaf', dev: BOMDevice, allDevi
  * TENANT-A VRF and the type-5 default it needs to originate.
  */
 export function borderLeaves(allDevices: BOMDevice[]): BOMDevice[] {
+  const sites = siteGroups(allDevices)
+  if (sites.length > 1) return sites.flatMap(borderLeaves)
   const leaves = allDevices.filter(d => d.subLayer === 'leaf')
   if (leaves.length <= 2) return leaves
   // Last MLAG pair. Leaves are emitted in pair order (idx 0&1, 2&3, …), so an
@@ -684,6 +689,7 @@ function clustersIn(allDevices: BOMDevice[], sub: string, base: number): Firewal
 
 /** The cluster a firewall belongs to, and its position in it (0 = preferred active). */
 export function clusterOf(fw: BOMDevice, allDevices: BOMDevice[]): { cluster: FirewallCluster; member: number } | undefined {
+  allDevices = siteScope(fw, allDevices)
   // Perimeter clusters number on from the internal ones: both sit on the
   // transit VLAN, where a shared HA group id would mean a shared virtual MAC.
   const own = firewallClusters(allDevices)
@@ -737,6 +743,7 @@ export function fwHandoffPlan(
   allDevices: BOMDevice[],
   role: 'border-leaf' | 'distribution' | 'core',
 ): FwHandoffLink[] {
+  allDevices = siteScope(dev, allDevices)
   const clusters = firewallClusters(allDevices)
   if (!clusters.length) return []
   // AQ14: in a three-tier campus the perimeter lands on the core, once, not on
@@ -811,6 +818,10 @@ export interface FabricInterfaceView { name: string; ip: string; peer?: string; 
  * renderers' own port arithmetic); other vendors get the port number.
  */
 export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], useCase: UseCase | '' = ''): FabricInterfaceView[] {
+  return readdressAll(interfaceView(dev, siteScope(dev, allDevices), useCase), dev.site)
+}
+
+function interfaceView(dev: BOMDevice, allDevices: BOMDevice[], useCase: UseCase | ''): FabricInterfaceView[] {
   const out: FabricInterfaceView[] = []
   const tierIdx = roleIndex(dev, allDevices, 0)
   // Cumulus fabric links are BGP unnumbered (Y6) — no /31 exists to show.
@@ -829,6 +840,7 @@ export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], use
         out.push({ name: `SVI VLAN ${g.vlan}`, ip: `${g.ip}/${FW_HANDOFF_PREFIX}`, kind: 'handoff' })
         g.ports.forEach((p, i) => out.push({ name: handoffPortName(dev, p), ip: `access VLAN ${g.vlan}`, peer: g.fws[i].hostname, kind: 'handoff' }))
       }
+      out.push(...dciView(dev, allDevices))
     }
   } else if (dev.subLayer === 'core') {
     out.push({ name: 'Loopback0', ip: `${campusCoreLoopback(tierIdx)}/32`, kind: 'loopback' })
@@ -867,12 +879,14 @@ export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], use
       const v = isViptelaOs(dev)
       out.push({ name: 'system-ip', ip: `${a.sysIp}/32`, kind: 'loopback' })
       out.push({ name: v ? 'ge0/0' : 'GigabitEthernet0/0/0', ip: `${a.wanIp}/30`, kind: 'fabric' })
-      out.push({ name: v ? 'ge0/2' : 'GigabitEthernet0/0/2', ip: `${a.lanIp}/24`, kind: 'handoff' })
-      out.push({ name: v ? 'ge0/3' : 'GigabitEthernet0/0/3', ip: `${a.guestIp}/24`, kind: 'handoff' })
+      if (!isDciRouter(dev, allDevices)) {
+        out.push({ name: v ? 'ge0/2' : 'GigabitEthernet0/0/2', ip: `${a.lanIp}/24`, kind: 'handoff' })
+        out.push({ name: v ? 'ge0/3' : 'GigabitEthernet0/0/3', ip: `${a.guestIp}/24`, kind: 'handoff' })
+      }
     } else {
       out.push({ name: dev.vendor === 'Juniper' ? 'lo0.0' : 'Loopback0', ip: `${wanLoopbackIp(dev, allDevices, tierIdx)}/32`, kind: 'loopback' })
     }
-    out.push(...siteView(dev, allDevices))
+    out.push(...dciView(dev, allDevices), ...siteView(dev, allDevices))
   } else if (dev.subLayer === 'site-switch') {
     out.push(...siteView(dev, allDevices))
   } else if (dev.subLayer.startsWith('oran-')) {
@@ -955,6 +969,7 @@ export function handoffPeers(allDevices: BOMDevice[], useCase: UseCase | '' = ''
  * so every /31 the fabric configured pointed at an address nothing held.
  */
 export function firewallHandoffs(fw: BOMDevice, allDevices: BOMDevice[], useCase: UseCase | '' = ''): FirewallHandoff[] {
+  allDevices = siteScope(fw, allDevices)
   if (fw.subLayer === 'perimeter-fw') {
     // AQ16: its inside is the transit segment to the internal firewall.
     const peer = allDevices.find(d => d.subLayer === 'firewall')
@@ -977,7 +992,7 @@ export function firewallHandoffs(fw: BOMDevice, allDevices: BOMDevice[], useCase
  */
 export function firewallTransitPlan(allDevices: BOMDevice[], useCase: UseCase | '' = ''): Array<FwHandoffSegment & { peer: BOMDevice }> {
   const { role, peers } = handoffPeers(allDevices, useCase)
-  return peers.flatMap(peer => fwHandoffSegments(fwHandoffPlan(peer, allDevices, role)).map(g => ({ ...g, peer })))
+  return peers.flatMap(peer => fwHandoffSegments(fwHandoffPlan(peer, allDevices, role)).map(g => ({ ...readdressAll(g, peer.site), peer })))
 }
 
 /**
@@ -998,7 +1013,7 @@ export function firewallMemberPort(fw: BOMDevice, allDevices: BOMDevice[], i: nu
 export interface PortPair {
   a: PortEnd
   b: PortEnd
-  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob' | 'site'
+  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob' | 'site' | 'dci'
 }
 /**
  * One end of a cabled pair. `unconfigured` marks an end the config engine
@@ -1059,6 +1074,10 @@ export function hostPortPlan(allDevices: BOMDevice[]): PortPair[] {
  * cable plant names the interfaces the configs configure (AP1).
  */
 export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' = ''): PortPair[] {
+  return siteGroups(allDevices).flatMap(g => fabricPortMap(g, useCase))
+}
+
+function fabricPortMap(allDevices: BOMDevice[], useCase: UseCase | ''): PortPair[] {
   const out: PortPair[] = []
   const byHost = new Map(allDevices.map(d => [d.hostname, d]))
   const spineLinks = new Map<string, FabricLink[]>()
@@ -1134,7 +1153,7 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
       })
     }
   }
-  out.push(...perimeterPortMap(allDevices, useCase), ...sitePortMap(allDevices))
+  out.push(...perimeterPortMap(allDevices, useCase), ...sitePortMap(allDevices), ...dciPortMap(allDevices))
   return out
 }
 
@@ -1402,9 +1421,9 @@ export const ADDRESS_PLAN: AddressRange[] = [
   { label: 'P2P FABRIC LINKS',   prefix: '10.99.0.0/16',  purpose: '/31 per leaf↔spine link, flat index (Z7); in a campus, per distribution↔core link (AQ14)' },
   { label: 'ROLE OVERFLOW',      prefix: '10.128.0.0/14', purpose: 'Reserved — loopbacks past the 254th device of a role (Z7). Do NOT allocate.' },
   { label: 'SITE LAN', prefix: '10.100.0.0/14', purpose: 'LAN of each WAN site, one /24 per site from 10.101.0.0',
-    useCases: ['wan', 'multisite', 'multicloud', 'aviatrix'] },
+    useCases: ['wan', 'multicloud', 'aviatrix'] },
   { label: 'SITE GUEST', prefix: '10.104.0.0/14', purpose: 'Guest and IoT segment of each SD-WAN site, one /24 per site',
-    useCases: ['wan', 'multisite', 'multicloud', 'aviatrix'] },
+    useCases: ['wan', 'multicloud', 'aviatrix'] },
   { label: 'O-RAN F1 / eCPRI',   prefix: '10.240.0.0/14', purpose: 'CU F1-C/F1-U (.240.x), DU F1-C/F1-U (.241.x), RU fronthaul (.242.x), RU + switch mgmt (.243.x) (AD1)',
     useCases: ['oran'] },
   { label: 'O-RAN MIDHAUL',      prefix: '10.250.1.0/24', purpose: 'Midhaul router-ids (AD1)',
@@ -1474,8 +1493,9 @@ export function leafHostPortMax(dev: BOMDevice, allDevices: BOMDevice[] = []): n
     ? (dev.ports || 48)
     : Math.max(1, (dev.ports || 48) - (dev.uplinks || 0) - 2)
   if (!isBorderLeaf(dev, allDevices)) return base
+  allDevices = siteScope(dev, allDevices)
   const fwCount = allDevices.filter(d => d.subLayer === 'firewall').length
-  return Math.max(1, base - fwCount)
+  return Math.max(1, base - fwCount - dciPortCount(allDevices))
 }
 
 /**
@@ -2930,7 +2950,7 @@ set protocols isis export LOOPBACKS-TO-ISIS
 # ── BGP / EVPN (spine peers DOWN to leaves; multipath; not a VTEP) ──────────
 set routing-options autonomous-system 65000
 set protocols bgp group LEAVES type external
-set protocols bgp group LEAVES local-address lo0.0
+set protocols bgp group LEAVES local-address ${lo0ip}
 set protocols bgp group LEAVES multihop ttl 3
 # The spine is NOT a VTEP: no-nexthop-change preserves the originating leaf's
 # VTEP as the EVPN next-hop. Without it the spine rewrites next-hop to its own
@@ -3082,7 +3102,7 @@ set protocols isis export LOOPBACKS-TO-ISIS
 # ── BGP / EVPN (eBGP over loopback needs local-address + multihop) ──────────
 set routing-options autonomous-system ${leafAsn}
 set protocols bgp group SPINE-RR type external
-set protocols bgp group SPINE-RR local-address lo0.0
+set protocols bgp group SPINE-RR local-address ${lo0ip}
 set protocols bgp group SPINE-RR multihop ttl 3
 ${leafSpineNeighbors}
 set protocols bgp group SPINE-RR multipath
@@ -3615,6 +3635,7 @@ ${paloAltoHaBlock(dev, allDevices, insideIfs)}`
 function iosxeWanConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
   const lo0 = wanLoopbackIp(dev, allDevices, idx)
   const site = siteLan(dev, allDevices)
+  const dci = isDciRouter(dev, allDevices)
   const prefix = site ? `${site.lan.net} mask 255.255.255.0` : '<CHANGE-ME-advertised-prefix>'
   return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
@@ -3637,8 +3658,7 @@ router ospf 1
   router-id ${lo0}
   passive-interface default
   no passive-interface GigabitEthernet0/0/0
-  no passive-interface GigabitEthernet0/0/1
-  area 0 authentication message-digest
+${dci ? '' : '  no passive-interface GigabitEthernet0/0/1\n'}  area 0 authentication message-digest
   log-adjacency-changes detail
 !
 interface GigabitEthernet0/0/0
@@ -3649,7 +3669,7 @@ interface GigabitEthernet0/0/0
   no ip ospf passive-interface
   no shutdown
 !
-interface GigabitEthernet0/0/1
+${dci ? '' : `interface GigabitEthernet0/0/1
 ${site ? `  description SITE-LAN to ${site.sw.hostname}
   ip address ${site.lan.ip} 255.255.255.0
   standby version 2
@@ -3661,8 +3681,8 @@ ${site ? `  description SITE-LAN to ${site.sw.hostname}
   ip ospf 1 area 0
   no shutdown
 !
-! ── BGP (eBGP to SP, iBGP to DC if multisite) ────────────────────────────────
-router bgp <CHANGE-ME-local-asn>
+`}! ── BGP (eBGP to SP, iBGP to DC if multisite) ────────────────────────────────
+router bgp ${dci ? 65200 : '<CHANGE-ME-local-asn>'}
   bgp router-id ${lo0}
   bgp log-neighbor-changes
   !
@@ -3675,10 +3695,10 @@ router bgp <CHANGE-ME-local-asn>
     neighbor <CHANGE-ME-sp-peer-ip> activate
     neighbor <CHANGE-ME-sp-peer-ip> prefix-list PL-OUT out
     neighbor <CHANGE-ME-sp-peer-ip> prefix-list PL-IN  in
-    network ${prefix}
-!
-ip prefix-list PL-OUT seq 10 permit ${site ? `${site.lan.net}/24` : '<CHANGE-ME-advertised-prefix>'}
-ip prefix-list PL-IN  seq 5  permit 0.0.0.0/0
+${dci ? '' : `    network ${prefix}
+`}!
+${dci ? '' : `ip prefix-list PL-OUT seq 10 permit ${site ? `${site.lan.net}/24` : '<CHANGE-ME-advertised-prefix>'}
+`}ip prefix-list PL-IN  seq 5  permit 0.0.0.0/0
 ip prefix-list PL-IN  seq 99 deny   0.0.0.0/0 le 32
 !
 ! ── IPSec / DMVPN (if SD-WAN overlay required) ───────────────────────────────
@@ -8011,6 +8031,8 @@ export interface SdWanCtx {
   guestIp: string
   /** Set when the site has access switches behind the router pair (AQ17). */
   site?: SiteLan
+  /** The router joins a data centre to the other sites and has no branch LAN (AQ18). */
+  dci?: boolean
 }
 
 /** Site identity + addressing of an SD-WAN edge, shared by the config and the LLD (AO4). */
@@ -8022,7 +8044,8 @@ export function sdwanAddressing(dev: BOMDevice, allDevices: BOMDevice[], idx = 0
   // routers at a site now share the site-id — which is how SD-WAN models a
   // dual-router site — and differ by system-ip.
   const tierIdx = roleIndex(dev, allDevices, idx)
-  const siteOrd = Math.floor(tierIdx / 2)
+  // A data-centre site is known from the BOM; roleIndex already restarts there.
+  const siteOrd = dev.site ?? Math.floor(tierIdx / 2)
   const member = tierIdx % 2
   // Addresses go through ipAdd so a large site count walks into the next
   // octet instead of emitting 10.10.300.1 (the Z7 overflow class).
@@ -8030,8 +8053,8 @@ export function sdwanAddressing(dev: BOMDevice, allDevices: BOMDevice[], idx = 0
     dev,
     siteId: 101 + siteOrd,
     sysIp: ipAdd('10.10.101.0', siteOrd * 256 + member + 1),
-    wanIp: ipAdd('203.0.113.0', tierIdx * 4 + 1),
-    wanGw: ipAdd('203.0.113.0', tierIdx * 4 + 2),
+    wanIp: ipAdd('203.0.113.0', (siteOrd * 2 + member) * 4 + 1),
+    wanGw: ipAdd('203.0.113.0', (siteOrd * 2 + member) * 4 + 2),
     // A /24 per site from 10.101.0.0, guest from 10.104.0.0. The old stride
     // was a whole /16 PER SITE, so an 8-site design reached 10.108.x and ran
     // through the reserved overflow supernet (AF3); guest then started at
@@ -8042,7 +8065,7 @@ export function sdwanAddressing(dev: BOMDevice, allDevices: BOMDevice[], idx = 0
 }
 
 function sdwanEdgeConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
-  const ctx = { ...sdwanAddressing(dev, allDevices, idx), site: siteLan(dev, allDevices) }
+  const ctx = { ...sdwanAddressing(dev, allDevices, idx), site: siteLan(dev, allDevices), dci: isDciRouter(dev, allDevices) }
   return isViptelaOs(dev) ? sdwanVedgeConfig(ctx) : sdwanCedgeConfig(ctx)
 }
 
@@ -8108,19 +8131,19 @@ vrf definition Mgmt-intf
  exit-address-family
 !
 vrf definition 1
- description CORPORATE-LAN
+ description ${c.dci ? 'DATA-CENTRE-INTERCONNECT' : 'CORPORATE-LAN'}
  rd 1:${siteId}
  address-family ipv4
   route-target export 1:1
   route-target import 1:1
  exit-address-family
-!
+${c.dci ? '' : `!
 vrf definition 2
  description GUEST-IOT
  rd 2:${siteId}
  address-family ipv4
  exit-address-family
-!
+`}!
 ! ── TRANSPORT (global table = VPN 0) ────────────────────────────────────────
 interface GigabitEthernet0/0/0
  description INET-TRANSPORT
@@ -8157,7 +8180,7 @@ interface GigabitEthernet0
 !
 ip route vrf Mgmt-intf 0.0.0.0 0.0.0.0 <CHANGE-ME-mgmt-gw>
 !
-! ── SERVICE-SIDE ────────────────────────────────────────────────────────────
+${c.dci ? '' : `! ── SERVICE-SIDE ────────────────────────────────────────────────────────────
 interface GigabitEthernet0/0/2
  description LAN-INTERFACE
  vrf forwarding 1
@@ -8170,7 +8193,7 @@ interface GigabitEthernet0/0/3
  ip address ${guestIp} 255.255.255.0${cedgeVrrp(c.site, 'guest')}
  no shutdown
 !
-! ── SD-WAN OVERLAY ──────────────────────────────────────────────────────────
+`}! ── SD-WAN OVERLAY ──────────────────────────────────────────────────────────
 sdwan
  interface GigabitEthernet0/0/0
   tunnel-interface
@@ -8220,7 +8243,10 @@ line vty 0 4
  transport input ssh
  exec-timeout 10 0
 !
-! ── ZONE-BASED FIREWALL (IOS-XE ZBF — not the Viptela policy container) ─────
+${c.dci ? `! No zone firewall here: VXLAN flows take different source ports each way, so
+! a stateful inspection would drop the replies. The site firewalls inspect.
+!
+` : `! ── ZONE-BASED FIREWALL (IOS-XE ZBF — not the Viptela policy container) ─────
 class-map type inspect match-any CM-LAN-TO-WAN
  match protocol tcp
  match protocol udp
@@ -8242,6 +8268,11 @@ zone-pair security ZP-LAN-WAN source LAN destination WAN
 zone-pair security ZP-GUEST-WAN source GUEST destination WAN
  service-policy type inspect PM-LAN-TO-WAN
 !
+! WAN is the overlay tunnels only, so this admits the other sites, not the
+! internet. Without it a server here could not be reached from another site.
+zone-pair security ZP-WAN-LAN source WAN destination LAN
+ service-policy type inspect PM-LAN-TO-WAN
+!
 interface GigabitEthernet0/0/2
  zone-member security LAN
 !
@@ -8251,7 +8282,10 @@ interface GigabitEthernet0/0/3
 interface Tunnel1
  zone-member security WAN
 !
-! ── APPLICATION-AWARE ROUTING + SLA ─────────────────────────────────────────
+interface Tunnel2
+ zone-member security WAN
+!
+`}! ── APPLICATION-AWARE ROUTING + SLA ─────────────────────────────────────────
 policy
  sla-class VOICE-SLA
   latency 150
@@ -9471,6 +9505,13 @@ export function needsLosslessFabric(useCase: UseCase | '', appTypes: readonly Ap
 }
 
 export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '' = '', appTypes: AppType[] = [], allDevices: BOMDevice[] = [], protoFeatures: string[] = []): string {
+  // One data centre at a time, in the standard address plan, then moved to the
+  // site's own block together with its interconnect section (AQ18).
+  const base = fabricConfig(dev, idx, useCase, appTypes, siteScope(dev, allDevices), protoFeatures)
+  return dev.site === undefined || !base ? base : readdress(base + dciConfig(dev, allDevices), dev.site)
+}
+
+function fabricConfig(dev: BOMDevice, idx: number, useCase: UseCase | '', appTypes: AppType[], allDevices: BOMDevice[], protoFeatures: string[]): string {
   if (NON_NETWORK_LAYERS.has(dev.subLayer)) return ''
   const service = perimeterConfig(dev, allDevices, useCase) ?? siteSwitchConfig(dev, allDevices)
   if (service !== undefined) return service

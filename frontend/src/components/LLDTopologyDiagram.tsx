@@ -1,5 +1,7 @@
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
+import { siteGroups } from '@/lib/site-plan'
+import { SiteSelect } from '@/components/ui/SiteSelect'
 import { SITE_VLANS, siteLan, sitePortMap } from '@/lib/branch'
 import { dmzSwitchPorts, internetEdgePorts, oobPort, oobSwitchPorts, OOB_VLAN, PERIMETER_VLANS } from '@/lib/perimeter'
 import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, campusCoreLinks, handoffPeers, wlcLinks, accessApPorts, wirelessControl, WLAN_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
@@ -499,7 +501,7 @@ function buildTieredLLD(
     const froms = shownRows.find(x => x.r.subLayer === c.from)?.devs ?? []
     const tos = shownRows.find(x => x.r.subLayer === c.to)?.devs ?? []
     if (!froms.length || !tos.length) continue
-    if (c.from === 'wan-edge' && c.to === 'wan-edge' && site.length) continue
+    if (c.from === 'wan-edge' && (site.length || useCase === 'multisite')) continue
     if (c.from === c.to) {
       // Same-tier runs pair consecutive members (an HA / site pair).
       for (let i = 0; i + 1 < froms.length; i += 2) add(froms[i].hostname, froms[i + 1].hostname, '—', '—', 'HA pair', { isDashed: true })
@@ -537,11 +539,12 @@ function buildWANLLD(devices: BOMDevice[], sc: string): LLDTopo {
 function buildMultisiteLLD(devices: BOMDevice[], sc: string): LLDTopo {
   return buildTieredLLD(devices, sc, 'multisite', [
     row('sdwan-controller', 'core', 'SD-WAN CONTROLLERS', 'vManage · vSmart · vBond', 'purple'),
-    row('wan-edge', 'wan', 'DCI / WAN EDGE', 'Inter-site transport · stretched EVPN RTs 65100:<vni>', 'amber'),
     row('firewall', 'dmz', 'PERIMETER', 'Firewalls · routed /31 handoff to the border leaves', 'red', 2),
     row('spine', 'spine', 'SPINE', 'eBGP underlay /31s · EVPN route exchange (not a VTEP)', 'blue'),
     row('leaf', 'leaf', 'LEAF / VTEP', `VXLAN · VLAN ${TENANT_OVERLAY.vlan} ↔ VNI ${TENANT_OVERLAY.l2vni} · ${TENANT_OVERLAY.vrf} L3VNI ${TENANT_OVERLAY.l3vni}`, 'green'),
-  ], { title: 'MULTISITE DCI LLD' })
+    // Below the border leaves they attach to (AQ18).
+    row('wan-edge', 'wan', 'WAN ROUTERS', 'Interconnect to the other data centres', 'amber'),
+  ], { title: 'MULTISITE LLD' })
 }
 
 const cloudRows = (edgeLabel: string): RowSpec[] => [
@@ -678,7 +681,10 @@ const ZONE_TIER: Record<string, string> = {
  * underlay, every campus said "802.1X · PoE" and offered a voice VLAN, and the
  * perimeter said "routed /31 handoff" after AN10 made it a transit VLAN /29.
  */
+/** One data centre at a time: with several fabrics in `devices` the first is drawn. */
 export function buildLLDTopology(devices: BOMDevice[], useCase: string, sc: string, configs?: Record<string, string>): LLDTopo {
+  const sites = siteGroups(devices)
+  if (sites.length > 1) return buildLLDTopology(sites[0], useCase, sc, configs ?? generateAllConfigs(devices, useCase as UseCase))
   const topo = withPerimeter(buildRawLLD(devices, useCase, sc), devices, useCase)
   const cfgs = codeOnlyConfigs(configs ?? generateAllConfigs(devices, useCase as UseCase))
   const facts = designFacts(devices, cfgs)
@@ -757,9 +763,12 @@ export function LLDTopologyDiagram({ devices, useCase = 'dc', siteCode = '', app
     () => generateAllConfigs(devices, useCase as UseCase, [], appTypes, protoFeatures),
     [devices, useCase, appTypes, protoFeatures],
   )
+  const [site, setSite] = useState('0')
+  const sites = useMemo(() => siteGroups(devices), [devices])
+  const drawn = sites.length > 1 ? sites.find(g => String(g[0].site) === site) ?? sites[0] : devices
   const topo = useMemo(
-    () => buildLLDTopology(devices, useCase, siteCode, configs),
-    [devices, useCase, siteCode, configs],
+    () => buildLLDTopology(drawn, useCase, drawn[0]?.site !== undefined ? `${siteCode || 'DC'}-S${drawn[0].site + 1}` : siteCode, configs),
+    [drawn, useCase, siteCode, configs],
   )
 
   const nodeMap: Record<string, LLDNode> = useMemo(
@@ -771,6 +780,7 @@ export function LLDTopologyDiagram({ devices, useCase = 'dc', siteCode = '', app
 
   return (
     <div className="space-y-3">
+      <SiteSelect sites={sites} value={site} onChange={v => { setSite(v); setSelectedNode(null) }} />
       {/* ── SVG canvas ── */}
       <div className="overflow-x-auto rounded-xl bg-[#080E1A] relative">
         <svg

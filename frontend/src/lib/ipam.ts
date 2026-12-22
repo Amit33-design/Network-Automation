@@ -1,3 +1,5 @@
+import { dciView } from '@/lib/dci'
+import { readdressAll, siteAggregate, siteBlock, siteGroups } from '@/lib/site-plan'
 import { SITE_VLANS, siteLan } from '@/lib/branch'
 import { OOB_VLAN, PERIMETER_VLANS, perimeterView } from '@/lib/perimeter'
 import type { AppType, BOMDevice, UseCase } from '@/types'
@@ -47,6 +49,14 @@ export function genIPBlocks(useCase: string, totalEndpoints: number, numSites: n
       range: r.purpose,
     }))
 
+  // AQ18: site 1 uses the blocks above; every other data centre has one of its own.
+  for (const [d] of siteGroups(devices)) {
+    const subnet = siteBlock(d.site ?? 0)
+    if (!subnet) continue
+    const a = siteAggregate(d.site!)
+    blocks.push({ label: `DATA CENTRE S${d.site! + 1}`, subnet, detail: `Same layout as site 1 · ${a.net}/${a.len} is announced to the other sites`, range: 'Loopbacks and VTEPs, firewall transit, perimeter, fabric links' })
+  }
+
   // ── User/tenant segments: a PLAN, not something the generators allocate ──
   // A WAN or cloud site's user LANs are the SITE LAN / SITE GUEST blocks (AQ17).
   if (!SITE_USE_CASES.has(useCase)) blocks.push(
@@ -70,6 +80,10 @@ export function genIPBlocks(useCase: string, totalEndpoints: number, numSites: n
 // ── Per-device IP allocations ────────────────────────────────────────────────
 
 export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
+  return siteGroups(devices).flatMap(g => readdressAll(fabricIPRows(useCase, g), g[0]?.site))
+}
+
+function fabricIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
   const rows: IPRow[] = []
   const spines = devices.filter(d => d.subLayer === 'spine')
   const leaves = devices.filter(d => d.subLayer === 'leaf')
@@ -147,6 +161,11 @@ export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
     }
     if (s.sw.vendor === 'Cisco') rows.push({ device: s.sw.hostname, layer: 'Site switch', iface: `Vlan${SITE_VLANS.lan.id}`, ip: s.lan.swIp, prefix: '/24', purpose: `Management · ${where}` })
   }
+  for (const d of devices.filter(x => x.subLayer === 'wan-edge')) {
+    for (const v of dciView(d, devices)) {
+      rows.push({ device: d.hostname, layer: 'WAN edge', iface: v.name, ip: v.ip.split('/')[0], prefix: '/31', purpose: `Interconnect to ${v.peer}` })
+    }
+  }
   const showAccess = access.slice(0, 8)
   showAccess.forEach(d => {
     rows.push({ device: d.hostname, layer: 'Access', iface: 'Vlan99', ip: campusMgmtIp(d, devices), prefix: '/24', purpose: 'OOB management SVI' })
@@ -178,9 +197,11 @@ export function genVLANs(useCase: string, devices: BOMDevice[] = [], appTypes: A
       { id: WLAN_VLANS.wlc.id, name: WLAN_VLANS.wlc.name, subnet: WLAN_VLANS.wlc.subnet, gw: WLAN_VLANS.wlc.vip, dhcp: 'Static', purpose: 'Wireless controller management', layer: 'mgmt' },
     ] : []),
   ]
-  const has = (sub: string) => devices.some(d => d.subLayer === sub)
   const V = PERIMETER_VLANS
-  const perimeter: VLANRow[] = [
+  // One set per data centre: the ids repeat, the subnets do not (AQ18).
+  const perimeter: VLANRow[] = siteGroups(devices).flatMap((g, _i, all) => {
+  const has = (sub: string) => g.some(d => d.subLayer === sub)
+  const rows: VLANRow[] = [
     ...(has('dmz-switch') ? [
       { id: V.outside.id, name: V.outside.name, subnet: '<CHANGE-ME-public-prefix>', gw: '<CHANGE-ME-outside-gateway> (edge router pair)', dhcp: 'Static', purpose: 'Internet edge routers to the firewall outside', layer: 'fw' },
       { id: V.dmz.id, name: V.dmz.name, subnet: V.dmz.subnet, gw: '10.96.10.1 (firewall)', dhcp: 'Static', purpose: 'Published services and load balancers', layer: 'fw' },
@@ -188,6 +209,8 @@ export function genVLANs(useCase: string, devices: BOMDevice[] = [], appTypes: A
     ...(has('perimeter-fw') ? [{ id: V.transit.id, name: V.transit.name, subnet: V.transit.subnet, gw: '10.96.20.1 (perimeter firewall)', dhcp: 'Static', purpose: 'Between the two firewall layers', layer: 'fw' }] : []),
     ...(has('oob-switch') && useCase !== 'campus' ? [{ id: OOB_VLAN.id, name: OOB_VLAN.name, subnet: '<CHANGE-ME-oob-subnet>', gw: '<CHANGE-ME-oob-gateway>', dhcp: 'ZTP reservations', purpose: 'Device management ports', layer: 'mgmt' }] : []),
   ]
+  return all.length > 1 ? readdressAll(rows, g[0].site).map(r => ({ ...r, purpose: `${r.purpose} · data centre S${g[0].site! + 1}` })) : rows
+  })
   return [...genVLANsBase(useCase, devices, appTypes), ...wireless, ...core, ...transit, ...perimeter]
 }
 

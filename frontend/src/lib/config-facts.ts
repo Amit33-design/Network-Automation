@@ -311,7 +311,8 @@ export const ROUTING_RULES: Record<FactPlatform, Record<RoutingFactName, Rule>> 
   },
   'ios-xe': {
     bgp: IOS_BGP, isis: IOS_ISIS, ospf: IOS_OSPF,
-    loopback: /^\s*interface Loopback\d/mi,
+    // An SD-WAN router's identity is its system-ip; it needs no Loopback0.
+    loopback: /^\s*interface Loopback\d|^\s*system-ip\s+\d/mi,
     vxlan: /^\s*interface nve\d/m,
     evpn: /^\s*l2vpn evpn\b|^\s*address-family l2vpn evpn\b/m,
     bfd: /^\s*bfd (?:interval|template)\b|^\s*neighbor \S+ fall-over bfd\b/m,

@@ -2,6 +2,8 @@ import type { AppState, BOMDevice, BudgetTier, CampusTopology, CampusWireless, P
 import { PRODUCTS } from './products'
 import { peerLinkPorts, wlcLinks, wirelessControl, handoffPeers, leafHostPortMax, campusBlocks, campusDownlinkMax } from './configgen'
 import { oobSwitchCount, perimeterPortMap } from './perimeter'
+import { dciPortCount, dciPortMap } from './dci'
+import { MAX_FABRIC_SITES, siteGroups } from './site-plan'
 import { SITE_USER_PORTS, siteLan, sitePortMap } from './branch'
 
 // ── Scale definitions ────────────────────────────────────────────────────────
@@ -46,7 +48,7 @@ const PREFERRED_PRODUCTS: Record<UseCase, Record<string, string>> = {
   gpu:        { spine: 'nxos-9364c',   leaf: 'nxos-9332c' },
   campus:     { core: 'cat9500-32c', distribution: 'cat9500', access: 'cat9200',  firewall: 'ftd4145', wlc: 'cat9800-40', ap: 'cw9172i' },
   wan:        { 'wan-edge': 'asr1002hx' },
-  multisite:  { spine: 'nxos-9336c',   leaf: 'nxos-93180yc', 'wan-edge': 'viptela-vedge', firewall: 'ftd4145' },
+  multisite:  { spine: 'nxos-9336c',   leaf: 'nxos-93180yc', 'wan-edge': 'asr1002hx', firewall: 'ftd4145' },
   // AA2: the cloud gateways are virtual appliances that terminate tunnels —
   // something on the ground has to originate them. The default on-ramp is the
   // Catalyst 8300 cEdge: 8x10G with IPsec/SD-WAN, which can actually carry a
@@ -318,7 +320,9 @@ function rackLabel(idx: number): string {
 const SEQUENTIAL_ROLES = new Set(['gpu-compute', 'ap'])
 
 export function generateHostnames(devices: BOMDevice[], siteCode: string): BOMDevice[] {
-  const site = (siteCode || 'SITE').toUpperCase().slice(0, 5)
+  // A multisite design marks the data centre after the site code: IAD-S2-….
+  const [, code5, dc = ''] = /^(.*?)(-S\d+)?$/.exec((siteCode || 'SITE').toUpperCase())!
+  const site = code5.slice(0, 5) + dc
   const counters: Record<string, number> = {}
 
   return devices.map(dev => {
@@ -357,7 +361,7 @@ export function campusHasCore(d: { topology?: CampusTopology; budgetTier?: Budge
 
 // ── Device list builder ───────────────────────────────────────────────────────
 
-export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'siteCode'> & {
+type DeviceListState = Pick<AppState, 'useCase' | 'scale' | 'siteCode'> & {
   totalEndpoints?: number
   bandwidthPerServer?: string
   oversubscription?: number
@@ -371,7 +375,27 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   numSites?: number
   cloudProviders?: string[]
   budgetTier?: BudgetTier
-}): BOMDevice[] {
+}
+
+/** Address blocks for 32 sites (see `lib/site-plan.ts`). */
+const siteCountOf = (n: number | undefined) => Math.min(MAX_FABRIC_SITES, Math.max(2, n ?? 1))
+
+/**
+ * A multisite design is one complete data centre per site (AQ18): its own
+ * fabric, perimeter, router pair and out-of-band switch. It used to be a single
+ * fabric with a router pair beside it, whatever the site count. Endpoints are
+ * split evenly; SD-WAN controllers are shared, so only the first site has them.
+ */
+export function buildDeviceList(state: DeviceListState): BOMDevice[] {
+  if (state.useCase !== 'multisite') return buildFabricDevices(state)
+  const n = siteCountOf(state.numSites)
+  const perSite = Math.ceil((state.totalEndpoints ?? 0) / n)
+  return Array.from({ length: n }, (_, site) => buildFabricDevices({ ...state, totalEndpoints: perSite, siteCode: `${(state.siteCode || 'DC').toUpperCase()}-S${site + 1}` })
+    .filter(d => site === 0 || d.subLayer !== 'sdwan-controller')
+    .map(d => ({ ...d, site, id: `${d.id}-s${site + 1}` }))).flat()
+}
+
+function buildFabricDevices(state: DeviceListState): BOMDevice[] {
   const useCase = (state.useCase || 'dc') as UseCase
   const scale = (state.scale || 'small') as Scale
   const budgetTier = state.budgetTier || ''
@@ -472,11 +496,11 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
     } else if (useCase === 'multisite') {
       const clos = computeSpineLeaf(prefs['leaf'], prefs['spine'])
       if (clos) {
-        const wanCount = Math.max(2, numSites <= 4 ? 2 : (numSites <= 8 ? 4 : Math.ceil(numSites / 2)))
-        scaleDef = { ...clos, 'wan-edge': wanCount }
+        // One site of the design; buildDeviceList repeats it (AQ18).
+        scaleDef = { ...clos, 'wan-edge': 2 }
         if (needFirewall) scaleDef['firewall'] = clos.spine <= 4 ? 2 : 4
       } else {
-        scaleDef = (SCALE_DEFS[scale] ?? SCALE_DEFS.small).multisite
+        scaleDef = { ...(SCALE_DEFS[scale] ?? SCALE_DEFS.small).multisite, 'wan-edge': 2 }
         if (needFirewall && !scaleDef['firewall']) scaleDef = { ...scaleDef, firewall: 2 }
       }
 
@@ -1193,6 +1217,18 @@ export function buildCabling(
   devices: BOMDevice[],
   linkDistances: AppState['linkDistances'],
 ): import('@/types').CableLink[] {
+  // Each data centre is cabled on its own; equal rows are then added up (AQ18).
+  const sites = siteGroups(devices)
+  if (sites.length > 1) {
+    const rows = new Map<string, import('@/types').CableLink>()
+    for (const l of sites.flatMap(s => buildCabling(s, linkDistances))) {
+      const k = [l.fromLayer, l.toLayer, l.cableType, l.speed, l.lengthM].join('|')
+      const r = rows.get(k)
+      if (r) { r.quantity += l.quantity; r.totalPrice += l.totalPrice } else rows.set(k, { ...l, id: `cable-${rows.size + 1}`, fromDevice: `${l.fromDevice} per site`, toDevice: `${l.toDevice} per site` })
+    }
+    return [...rows.values()]
+  }
+
   const byLayer = devices.reduce<Record<string, BOMDevice[]>>((acc, d) => {
     acc[d.subLayer] = [...(acc[d.subLayer] ?? []), d]
     return acc
@@ -1206,6 +1242,8 @@ export function buildCabling(
     const tos   = byLayer[conn.to]   ?? []
     if (!froms.length || !tos.length) continue
     if (conn.unlessLayer && byLayer[conn.unlessLayer]?.length) continue
+    // The interconnect lands on the border leaves and is billed from its port plan (AQ18).
+    if (conn.from === 'wan-edge' && froms[0].site !== undefined) continue
 
     const distM  = linkDistances[conn.key] ?? EXTRA_LINK_DISTANCES[conn.key] ?? 5
     // A link runs at the slower end's speed (Z2) — not the `from` device's.
@@ -1281,7 +1319,7 @@ export function buildCabling(
   // Billed from the port plan itself, so the count is what the configs use.
   const layerOf = new Map(devices.map(d => [d.hostname, d.subLayer]))
   const service = new Map<string, number>()
-  for (const p of [...perimeterPortMap(devices), ...sitePortMap(devices)]) {
+  for (const p of [...perimeterPortMap(devices), ...sitePortMap(devices), ...dciPortMap(devices)]) {
     const k = `${layerOf.get(p.a.device)}|${layerOf.get(p.b.device)}`
     service.set(k, (service.get(k) ?? 0) + 1)
   }
@@ -1290,7 +1328,8 @@ export function buildCabling(
     const site = to === 'site-switch'
     const oob = from === 'oob-switch'
     const distM = oob ? (linkDistances.oob ?? 20) : site ? 3 : (linkDistances.perimeter ?? 3)
-    const speed = oob || site ? '1G' : from === to ? linkSpeed(byLayer[from][0], byLayer[from][0]) : '10G'
+    const dci = from === 'wan-edge' && to === 'leaf'
+    const speed = oob || site || (dci && byLayer[from][0].speed === '1G') ? '1G' : from === to ? linkSpeed(byLayer[from][0], byLayer[from][0]) : '10G'
     const cable = oob || site ? CAT6A : selectCable(distM, speed)
     const unit = cable.unitCost + cable.costPerM * distM
     links.push({
@@ -1428,6 +1467,7 @@ export function validateBOM(
     bandwidthPerServer?: string
     oversubscription?: number
     budgetTier?: BudgetTier
+    numSites?: number
   } = {},
 ): BOMValidationIssue[] {
   const issues: BOMValidationIssue[] = []
@@ -1472,8 +1512,25 @@ export function validateBOM(
   }
 
   // ── Spine-leaf validation (DC, GPU, multisite) ──
-  const leaves = devices.filter(d => d.subLayer === 'leaf')
-  const spines = devices.filter(d => d.subLayer === 'spine')
+  // Sites are identical, so one of them stands for the design (AQ18).
+  const sites = siteGroups(devices)
+  const fabric = sites[0] ?? []
+  const leaves = fabric.filter(d => d.subLayer === 'leaf')
+  const spines = fabric.filter(d => d.subLayer === 'spine')
+
+  if (uc === 'multisite' && sites.length > 1) {
+    if ((state.numSites ?? 0) > sites.length) {
+      issues.push({ severity: 'error', category: 'capacity',
+        message: `${state.numSites} data centres requested, but the address plan has room for ${MAX_FABRIC_SITES}. This BOM holds ${sites.length}. For many small locations choose the WAN design instead.` })
+    }
+    if (dciPortCount(fabric) === 0) {
+      issues.push({ severity: 'error', category: 'capacity',
+        message: `No interconnect is generated for ${fabric.find(d => d.subLayer === 'wan-edge')?.model ?? 'a design without WAN routers'}, so the sites are not joined. Choose an ASR 1000, Catalyst 8300, ISR or MX router.` })
+    } else {
+      issues.push({ severity: 'info', category: 'capacity',
+        message: 'Servers at different sites reach each other over VXLAN, which adds 50 bytes to every packet, plus the WAN tunnel header. Order circuits with an MTU of at least 1700 bytes, or 9216 for jumbo frames.' })
+    }
+  }
 
   if (leaves.length > 0 && spines.length > 0) {
     const leafSample = leaves[0]
@@ -1515,12 +1572,12 @@ export function validateBOM(
     // Z2 cap-vs-truncate, re-homed onto the border leaves in Z3: the generator
     // silently drops handoffs past the SKU's port count, so the BOM can bill
     // cables that land on unconfigured ports.
-    const fwCount = devices.filter(d => d.subLayer === 'firewall').length
+    const fwCount = fabric.filter(d => d.subLayer === 'firewall').length
     if (fwCount > 0 && leaves.length > 0) {
       // Border leaves keep their uplink block; the handoff eats host ports.
-      const hostPorts = leafSample.uplinkStart
+      const hostPorts = (leafSample.uplinkStart
         ? leafSample.ports
-        : Math.max(1, leafSample.ports - leafUplinks - 2)
+        : Math.max(1, leafSample.ports - leafUplinks - 2)) - dciPortCount(fabric)
       if (fwCount >= hostPorts) {
         issues.push({
           severity: 'error',
@@ -1539,7 +1596,7 @@ export function validateBOM(
         message: 'Only 1 spine switch — single point of failure in the fabric.' })
     }
 
-    const totalDownlinks = leaves.length * leafDownlinks
+    const totalDownlinks = sites.length * leaves.length * leafDownlinks
     if (endpoints > 0 && endpoints > totalDownlinks) {
       issues.push({ severity: 'error', category: 'capacity',
         message: `${endpoints} endpoints exceed total leaf downlink capacity (${totalDownlinks} ports). Add more leaf switches or use higher-density models.` })

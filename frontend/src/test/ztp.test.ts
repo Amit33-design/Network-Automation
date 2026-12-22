@@ -227,7 +227,8 @@ describe('provisioning path (how a device is really onboarded)', () => {
   })
 
   it('a vEdge onboards via Viptela ZTP / vBond with a Viptela bootstrap', () => {
-    const v = plan('multisite').entries.filter(e => /vedge/i.test(e.identity.model))
+    const base = buildDeviceList({ useCase: 'wan', scale: 'medium', siteCode: 'T' }).find(d => d.subLayer === 'wan-edge')!
+    const v = buildZTPPlan([{ ...base, vendor: 'Cisco', model: 'vEdge 2000', features: ['SD-WAN'] }], {}).entries
     expect(v.length).toBeGreaterThan(0)
     for (const e of v) {
       expect(e.identity.method).toBe('Viptela-ZTP')

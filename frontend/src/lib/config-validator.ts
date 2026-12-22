@@ -299,6 +299,8 @@ function checkBGPPeerSymmetry(configs: Record<string, string>): ValidationCheck 
     // `ip address X` (IOS/NX-OS/EOS/OS10) and EXOS `ipaddress X MASK` (AM6 —
     // without the second form every EXOS underlay peer read as a phantom).
     for (const m of cfg.matchAll(/\bip ?address\s+(\d+\.\d+\.\d+\.\d+)/g)) allIPs.add(m[1])
+    // Junos `family inet address X/31` and SR Linux `address X/31 {` or `ip-prefix X/31`.
+    for (const m of cfg.matchAll(/\bfamily inet address\s+(\d+\.\d+\.\d+\.\d+)|^\s*(?:address|ip-prefix)\s+(\d+\.\d+\.\d+\.\d+)\/\d+/gm)) allIPs.add(m[1] ?? m[2])
   }
 
   const unreachable: { host: string; peer: string }[] = []

@@ -1,5 +1,8 @@
 import { SITE_VLANS, siteLan } from '@/lib/branch'
 import { dmzSwitchPorts, oobPort, PERIMETER_VLANS } from '@/lib/perimeter'
+import { dciSpinePeers } from '@/lib/dci'
+import { siteAggregate, siteAsn, siteGroups } from '@/lib/site-plan'
+import { SiteSelect } from '@/components/ui/SiteSelect'
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, DeviceMetrics, UseCase } from '@/types'
 import { formatUptime } from '@/lib/utils'
@@ -109,6 +112,9 @@ interface TopoRegion {
   protocol?: string
   fill: string
   stroke: string
+  /** Horizontal extent; the full node area when absent. */
+  x?: number
+  w?: number
 }
 
 /** Dashed callout around a named subset of nodes (e.g. the border-leaf pair). */
@@ -139,6 +145,8 @@ interface Topo {
   title: string
   subtitle: string
   svgH: number
+  /** Canvas width when it differs from the default (several sites side by side). */
+  svgW?: number
   tiers?: TierLabel[]
   regions?: TopoRegion[]
   groups?: NodeGroup[]
@@ -373,7 +381,7 @@ interface HldRowSpec {
   layer: string
   label: string
   cap: number
-  group: 'cloud' | 'edge' | 'fabric' | 'compute' | 'ran' | 'mgmt'
+  group: 'cloud' | 'edge' | 'fabric' | 'compute' | 'wan' | 'ran' | 'mgmt'
   /** Another tier drawn in the same row. */
   also?: string
   /** Outside the bill of materials: the ISP, or hosts the customer attaches. */
@@ -423,6 +431,11 @@ function externalNodes(devices: BOMDevice[], useCase: string, shown: (sub: strin
   if (SITE_USE_CASES.includes(useCase)) return siteExternalNodes(devices, useCase, shown, cfgs, ctx)
   if (!['dc', 'campus', 'multisite'].includes(useCase)) return {}
   const out: Record<string, ExternalNode[]> = {}
+  const routers = useCase === 'multisite' ? shown('wan-edge') : []
+  if (routers.length) out['ext-transport'] = [{
+    id: 'ext-wan0', label: 'WAN TO OTHER SITES', detail: 'Provider circuits', to: routers, above: false,
+    protocol: /tunnel mode sdwan/.test(cfgs[routers[0].id] ?? '') ? 'SD-WAN IPsec' : 'eBGP',
+  }]
   const edge = shown('internet-edge'), fw = shown('firewall')
   if (edge.length) out['ext-internet'] = edge.map((d, i) => ({ id: `ext-isp${i}`, label: `INTERNET (ISP ${i + 1})`, detail: 'Provider circuit', to: [d], protocol: 'eBGP', above: true }))
   else if (fw.length) out['ext-internet'] = [{ id: 'ext-isp0', label: 'INTERNET', detail: 'Provider circuits', to: fw, protocol: 'ISP handoff', above: true }]
@@ -485,16 +498,84 @@ const GROUP_ZONE: Record<HldRowSpec['group'], { fill: string; stroke: string }> 
   edge:    { fill: 'rgba(127,29,29,0.26)',  stroke: '#B91C1C' },
   fabric:  { fill: 'rgba(29,78,216,0.24)',  stroke: '#1D4ED8' },
   compute: { fill: 'rgba(21,128,61,0.24)',  stroke: '#15803D' },
+  wan:     { fill: 'rgba(120,53,15,0.24)',  stroke: '#B45309' },
   ran:     { fill: 'rgba(91,33,182,0.22)',  stroke: '#7C3AED' },
   mgmt:    { fill: 'rgba(68,64,60,0.30)',   stroke: '#78716C' },
+}
+
+/**
+ * A data-centre site reaches the others below its leaves: border leaf, WAN
+ * routers, transport. Drawn in that order no link crosses another tier.
+ */
+const MULTISITE_ROWS: HldRowSpec[] = (() => {
+  const wan = new Set(['wan-edge', 'ext-transport'])
+  const rest = HLD_ROWS.filter(r => !wan.has(r.sub))
+  const at = rest.findIndex(r => r.sub === 'ext-servers') + 1
+  const pick = (sub: string) => ({ ...HLD_ROWS.find(r => r.sub === sub)!, group: 'wan' as const })
+  return [...rest.slice(0, at), { ...pick('wan-edge'), label: 'WAN ROUTERS' }, pick('ext-transport'), ...rest.slice(at)]
+})()
+
+/** Tiers shown when several sites share the canvas; one site at a time shows all of them. */
+const OVERVIEW_ROWS = new Set(['firewall', 'spine', 'leaf', 'wan-edge', 'ext-transport'])
+const OVERVIEW_SITES = 4
+const SITE_COLORS = ['#60A5FA', '#4ADE80', '#C084FC', '#FB923C']
+const SITE_W = 2 * NW + 16
+const SITE_GAP = 44
+
+/** Every data centre of a multisite design side by side, joined by the WAN (AQ18). */
+function buildSitesTopology(devices: BOMDevice[], useCase: string, sc: string, configs: Record<string, string>, selection: { underlay?: string; overlay?: string[] } & HldContext): Topo {
+  const groups = siteGroups(devices)
+  const shown = groups.slice(0, OVERVIEW_SITES)
+  const parts = shown.map(g => buildDesignTopology(g, useCase, sc, configs, { ...selection, overview: true }))
+  const base = parts[0]
+  const svgW = Math.max(SVG_W, LEFT_W + 24 + shown.length * (SITE_W + SITE_GAP) + 90)
+  const span = shown.length * SITE_W + (shown.length - 1) * SITE_GAP
+  const x0 = LEFT_W + (svgW - LEFT_W - 90 - span) / 2
+  const mid = LEFT_W + CONTENT_W / 2
+  const nodes: HLDNode[] = [], links: HLDLink[] = [], regions: TopoRegion[] = []
+  const bottom = Math.max(...base.nodes.filter(n => n.id !== 'ext-wan0').map(n => n.y)) + NH + 16
+  parts.forEach((p, i) => {
+    const left = x0 + i * (SITE_W + SITE_GAP)
+    const dx = left + SITE_W / 2 - mid
+    nodes.push(...p.nodes.filter(n => n.id !== 'ext-wan0').map(n => ({ ...n, x: n.x + dx })))
+    links.push(...p.links)
+    const site = shown[i][0].site!, a = siteAggregate(site)
+    regions.push({
+      id: `r-site${i}`, x: left - 14, w: SITE_W + 28, yStart: 52, yEnd: bottom, label: `${sc ? `${sc.toUpperCase()}-` : ''}S${site + 1}`,
+      protocol: `Spine AS ${siteAsn(65000, site)} · ${a.net}/${a.len}`, fill: `${SITE_COLORS[i]}14`, stroke: SITE_COLORS[i],
+    })
+  })
+  const wan = base.nodes.find(n => n.id === 'ext-wan0')
+  if (wan) nodes.push({ ...wan, x: x0 + span / 2 - NW / 2, label: 'WAN', model: 'Provider circuits' })
+  // Read from the plan the configs use, so no session is drawn that is not configured.
+  const byHost = new Map(nodes.map(n => [n.label, n.id]))
+  shown.forEach((g, i) => {
+    const spine = g.filter(d => d.subLayer === 'spine')[1] ?? g.find(d => d.subLayer === 'spine')
+    const next = shown[i + 1]
+    const peer = spine && next ? dciSpinePeers(spine, devices).find(p => p.dev.site === next[0].site) : undefined
+    if (spine && peer) links.push(mkLink(byHost.get(spine.hostname)!, byHost.get(peer.dev.hostname)!, '', 'EVPN between sites', '', '', '', { isHaSync: true }))
+  })
+  const id = (site: number, sub: string) => byHost.get(shown[site]?.find(d => d.subLayer === sub && (sub !== 'leaf' || borderLeaves(shown[site]).includes(d)))?.hostname ?? '')
+  const seq = [id(0, 'spine'), id(0, 'leaf'), id(0, 'wan-edge'), wan ? 'ext-wan0' : undefined, id(1, 'wan-edge'), id(1, 'leaf'), id(1, 'spine')]
+  const count = (sub: string) => devices.filter(d => d.subLayer === sub).length
+  return {
+    ...base, nodes, links, regions, svgW, groups: [], traffic: [],
+    flows: seq.every(Boolean) ? [{ id: 'dci', icon: '↔', label: 'Site to site', color: '#F59E0B', animDur: 2.6,
+      desc: 'Spine → border leaf → WAN router → provider → the same path at the other site (VXLAN end to end)', nodeSeq: seq as string[] }] : [],
+    title: `Multisite HLD${sc ? ` — ${sc}` : ''}`,
+    subtitle: `${groups.length} data centres${groups.length > shown.length ? ` (showing ${shown.length})` : ''} · ${count('spine')} spine · ${count('leaf')} leaf (border pair shown) · ${count('firewall')} firewall · ${count('wan-edge')} WAN routers · choose a site for its internet edge, DMZ and management`,
+  }
 }
 
 export function buildDesignTopology(
   devices: BOMDevice[], useCase: string, sc: string,
   configs?: Record<string, string>,
-  selection: { underlay?: string; overlay?: string[] } & HldContext = {},
+  selection: { underlay?: string; overlay?: string[]; overview?: boolean } & HldContext = {},
 ): Topo {
   const uc = useCase as UseCase
+  if (siteGroups(devices).length > 1) return buildSitesTopology(devices, useCase, sc, configs ?? generateAllConfigs(devices, uc), selection)
+  const overview = selection.overview
+  const ROWS = useCase === 'multisite' ? MULTISITE_ROWS.filter(r => !overview || OVERVIEW_ROWS.has(r.sub)) : HLD_ROWS
   const cfgs = codeOnlyConfigs(configs ?? generateAllConfigs(devices, uc))
   const facts = designFacts(devices, cfgs)
   const border = new Set(useCase === 'dc' || useCase === 'multisite' ? borderLeaves(devices).map(d => d.id) : [])
@@ -506,15 +587,16 @@ export function buildDesignTopology(
       const other = devices.filter(d => d.subLayer === r.also)
       return [...other.slice(0, 1), ...all.slice(0, 2), ...other.slice(1, 2)]
     }
+    if (r.sub === 'leaf' && overview) return all.filter(d => border.has(d.id))
     if (r.sub === 'leaf') {
       // The first pairs plus the border pair, so the handoff is visible.
       const head = all.filter(d => !border.has(d.id)).slice(0, Math.max(2, r.cap - border.size))
       return [...head, ...all.filter(d => border.has(d.id))].slice(0, r.cap)
     }
-    return all.slice(0, r.cap)
+    return all.slice(0, overview ? 2 : r.cap)
   }
   const external = externalNodes(devices, useCase, sub => pick(HLD_ROWS.find(r => r.sub === sub)!), cfgs, selection)
-  const rows = HLD_ROWS
+  const rows = ROWS
     .filter(r => (r.external ? external[r.sub] : devices.some(d => d.subLayer === r.sub)))
     .map(r => ({
       r: r.sub === 'dmz-switch' && !devices.some(d => d.subLayer === 'load-balancer') ? { ...r, label: 'PERIMETER SW' } : r,
@@ -536,7 +618,7 @@ export function buildDesignTopology(
       external[r.sub].forEach((e, i) => nodes.push(mkNode(e.id, e.label, e.detail, r.layer, 'External', '—', '—', xs[i], yOf(ri), { role: 'external' })))
       return
     }
-    const gap = devs.length > 4 ? 16 : devs.length > 2 ? 40 : 200
+    const gap = overview || devs.length > 4 ? 16 : devs.length > 2 ? 40 : 200
     const xs = xCentered(devs.length, gap)
     devs.forEach((d, i) => {
       const cfg = cfgs[d.id] ?? ''
@@ -619,8 +701,10 @@ export function buildDesignTopology(
       : kind === 'ap' ? 'PoE'
       : kind === 'campus' ? '802.1Q trunk'
       : kind === 'site' ? 'Site LAN'
+      : kind === 'dci' ? 'eBGP /31'
       : kind === 'host' ? 'Server access' : kind
-    links.push(mkLink(nodeId(a), nodeId(b), speed, protocol, ports[0], ports[1], subnet, { isHaSync: kind === 'peer-link' }))
+    const down = rowOf(a) <= rowOf(b)
+    links.push(mkLink(nodeId(down ? a : b), nodeId(down ? b : a), speed, protocol, ports[down ? 0 : 1], ports[down ? 1 : 0], subnet, { isHaSync: kind === 'peer-link' }))
     linked.add([a.id, b.id].sort().join('|'))
     tierLinked.add([a.subLayer, b.subLayer].sort().join('|'))
   }
@@ -632,6 +716,7 @@ export function buildDesignTopology(
   // Tier pairs the BOM cables that no configured port already drew.
   for (const c of LAYER_ADJACENCY) {
     if (c.from === 'firewall' && c.to === 'firewall') continue
+    if (c.from === 'wan-edge' && useCase === 'multisite') continue
     // Routers at a site meet on the site switches; no cable joins them directly.
     if (c.from === 'wan-edge' && c.to === 'wan-edge' && devices.some(d => d.subLayer === 'site-switch')) continue
     const froms = rows.find(x => x.r.sub === c.from)?.devs ?? []
@@ -666,9 +751,10 @@ export function buildDesignTopology(
   const groups = [...new Set(rows.map(x => x.r.group))]
   for (const g of groups) {
     const idx = rows.map((x, i) => (x.r.group === g ? i : -1)).filter(i => i >= 0)
-    const label = g === 'cloud' ? 'CLOUD' : g === 'edge' ? 'EDGE / PERIMETER' : g === 'compute' ? (sites ? 'USERS' : 'COMPUTE') : g === 'ran' ? 'RAN' : g === 'mgmt' ? 'MANAGEMENT' : fabricLabel
+    const label = g === 'cloud' ? 'CLOUD' : g === 'edge' ? 'EDGE / PERIMETER' : g === 'compute' ? (sites ? 'USERS' : 'COMPUTE') : g === 'ran' ? 'RAN' : g === 'wan' ? 'INTERCONNECT' : g === 'mgmt' ? 'MANAGEMENT' : fabricLabel
     const sub = g === 'fabric' ? (sites ? `VLAN ${SITE_VLANS.lan.id} ${SITE_VLANS.lan.name}` : caption)
       : g === 'edge' ? (pfws.length ? 'Two firewall layers with a DMZ between them' : fws.length ? 'Firewall HA cluster · routed handoff' : 'WAN transport')
+      : g === 'wan' ? 'eBGP to the border leaves'
       : g === 'cloud' ? 'Provider-managed · Terraform'
       : g === 'compute' ? (sites ? 'Attached to the site switches' : useCase === 'campus' ? 'Attached to the access layer' : 'Hosts attached to the leaves')
       : g === 'mgmt' ? `Management ports of ${devices.filter(d => oobPort(d)).length} devices, off the production network`
@@ -713,6 +799,9 @@ export function buildDesignTopology(
     { id: 'wifi', icon: '📶', label: 'Wi-Fi client', color: '#22D3EE', animDur: 2.2,
       desc: 'Access point → access → distribution → wireless controller (CAPWAP tunnel)',
       nodeSeq: [id(first('ap')), id(first('access')), id(first('distribution')), id(first('wlc'))] },
+    { id: 'dci', icon: '↔', label: 'To other sites', color: '#F59E0B', animDur: 2.0,
+      desc: 'Leaf → spine → border leaf → WAN router → the other data centres',
+      nodeSeq: useCase === 'multisite' ? [id(leaves[0]), id(first('spine')), id(leaves.find(l => border.has(l.id))), id(first('wan-edge')), external['ext-transport']?.length ? 'ext-wan0' : ''] : [''] },
     { id: 'wan', icon: '↔', label: 'Site to site', color: '#F59E0B', animDur: 2.0,
       desc: 'Site switch → WAN edge → transport → WAN edge → switch at another site',
       nodeSeq: [id(first('site-switch')), id(first('wan-edge')), external['ext-transport']?.length ? 'ext-wan0' : '', id(first('wan-edge', 2)), id(first('site-switch', 2))] },
@@ -796,9 +885,13 @@ export function HLDTopologyDiagram({
     () => generateAllConfigs(devices, useCase as UseCase, [], appTypes, protoFeatures),
     [devices, useCase, appTypes, protoFeatures],
   )
+  // AQ18: every site at once, or one of them with all its tiers.
+  const [site, setSite] = useState('all')
+  const sites = useMemo(() => siteGroups(devices), [devices])
+  const drawn = sites.length > 1 && site !== 'all' ? sites.find(g => String(g[0].site) === site) ?? devices : devices
   const topo = useMemo(
-    () => buildTopology(devices, useCase, underlayProtocol, overlayProtocols, siteCode, configs, { cloudProviders, coloProvider }),
-    [devices, useCase, underlayProtocol, overlayProtocols, siteCode, configs, cloudProviders, coloProvider],
+    () => buildTopology(drawn, useCase, underlayProtocol, overlayProtocols, drawn === devices ? siteCode : `${siteCode || 'DC'}-S${Number(site) + 1}`, configs, { cloudProviders, coloProvider }),
+    [drawn, devices, site, useCase, underlayProtocol, overlayProtocols, siteCode, configs, cloudProviders, coloProvider],
   )
 
   // C2: per-node health overlay — simulated telemetry snapshot, keyed by node id.
@@ -847,6 +940,7 @@ export function HLDTopologyDiagram({
     return segs.join(' ')
   }, [activeFlowObj, nodeMap, topo.links])
 
+  const W = topo.svgW ?? SVG_W
   const LEGEND_Y = topo.svgH - 56
 
   if (!devices.length) {
@@ -861,6 +955,7 @@ export function HLDTopologyDiagram({
 
   return (
     <div className="space-y-3">
+      <SiteSelect sites={sites} value={site} onChange={v => { setSite(v); setSelectedNode(null) }} allLabel="All sites" />
       {/* ── Flow scenario bar ──────────────────────────────────────── */}
       <div className="flex flex-wrap gap-2 mb-1">
         <span className="text-xs text-gray-500 self-center mr-1 font-semibold uppercase tracking-wider">Packet Flow:</span>
@@ -913,7 +1008,7 @@ export function HLDTopologyDiagram({
       {/* ── SVG canvas ────────────────────────────────────────────── */}
       <div className="overflow-x-auto rounded-xl bg-[#080E1A] relative">
         <svg
-          viewBox={`0 0 ${SVG_W} ${topo.svgH}`}
+          viewBox={`0 0 ${W} ${topo.svgH}`}
           style={{ width: '100%', height: 'auto', display: 'block', fontFamily: 'monospace' }}
           role="img"
           aria-label={`High-level network topology diagram for ${useCase} design with ${topo.nodes.length} devices across ${topo.zones.length} security zones`}
@@ -947,13 +1042,13 @@ export function HLDTopologyDiagram({
           </defs>
 
           {/* ── Background ── */}
-          <rect width={SVG_W} height={topo.svgH} fill="#080E1A" />
+          <rect width={W} height={topo.svgH} fill="#080E1A" />
 
           {/* ── Security zones ── */}
           {topo.zones.map(z => (
             <g key={z.id}>
               <rect
-                x={0} y={z.yStart} width={SVG_W} height={z.yEnd - z.yStart}
+                x={0} y={z.yStart} width={W} height={z.yEnd - z.yStart}
                 fill={z.fill} stroke={z.stroke} strokeWidth={0.8} opacity={1} />
               {/* Left accent rail for clear zone separation */}
               <rect x={0} y={z.yStart} width={3} height={z.yEnd - z.yStart} fill={z.stroke} opacity={0.85} />
@@ -979,14 +1074,14 @@ export function HLDTopologyDiagram({
           {(topo.regions ?? []).map(r => (
             <g key={r.id}>
               <rect
-                x={LEFT_W + 6} y={r.yStart} width={SVG_W - LEFT_W - 74} height={r.yEnd - r.yStart}
+                x={r.x ?? LEFT_W + 6} y={r.yStart} width={r.w ?? W - LEFT_W - 74} height={r.yEnd - r.yStart}
                 rx={14} fill={r.fill} stroke={r.stroke} strokeWidth={1.1} strokeDasharray="6 4" />
-              <text x={SVG_W - 82} y={r.yStart + 15} textAnchor="end"
+              <text x={r.x !== undefined ? r.x + r.w! - 10 : W - 82} y={r.yStart + 15} textAnchor="end"
                     fill={r.stroke} fontSize={9} fontWeight="700" letterSpacing="0.08em">
                 {r.label}
               </text>
               {r.protocol && (
-                <text x={SVG_W - 82} y={r.yStart + 28} textAnchor="end"
+                <text x={r.x !== undefined ? r.x + r.w! - 10 : W - 82} y={r.yStart + 28} textAnchor="end"
                       fill="#CBD5E1" fontSize={7.5} fontWeight="500" opacity={0.9}>
                   {r.protocol}
                 </text>
@@ -1078,9 +1173,9 @@ export function HLDTopologyDiagram({
             <g key={t.id}>
               {/* Right-aligned to the edge so long tier names (DISTRIBUTION,
                   SD-WAN CONTROLLERS) are never clipped by the viewBox. */}
-              <line x1={SVG_W - 90} y1={t.y + 3} x2={SVG_W - 8} y2={t.y + 3}
+              <line x1={W - 90} y1={t.y + 3} x2={W - 8} y2={t.y + 3}
                     stroke={t.color} strokeWidth={1} opacity={0.5} />
-              <text x={SVG_W - 8} y={t.y - 1} fill={t.color} textAnchor="end"
+              <text x={W - 8} y={t.y - 1} fill={t.color} textAnchor="end"
                     fontSize={8.5} fontWeight="700" letterSpacing="0.06em">
                 {t.label}
               </text>
@@ -1254,11 +1349,11 @@ export function HLDTopologyDiagram({
           })}
 
           {/* ── Legend ── */}
-          <line x1={LEFT_W} y1={LEGEND_Y} x2={SVG_W - RIGHT_PAD} y2={LEGEND_Y} stroke="#1E293B" strokeWidth={0.8} />
+          <line x1={LEFT_W} y1={LEGEND_Y} x2={W - RIGHT_PAD} y2={LEGEND_Y} stroke="#1E293B" strokeWidth={0.8} />
           <text x={LEFT_W + 8} y={LEGEND_Y + 14} fill="#94A3B8" fontSize={7}>
             ━━ Active path  · · · HA sync / OOB  ·  Click device for details  ·  Select flow scenario above to animate packet path
           </text>
-          <text x={SVG_W - RIGHT_PAD} y={LEGEND_Y + 14} textAnchor="end" fill="#1D4ED8" fontSize={7} opacity={0.6}>
+          <text x={W - RIGHT_PAD} y={LEGEND_Y + 14} textAnchor="end" fill="#1D4ED8" fontSize={7} opacity={0.6}>
             NetDesign AI · HLD
           </text>
         </svg>

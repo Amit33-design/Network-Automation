@@ -2,6 +2,7 @@
  * Internet edge, DMZ and out-of-band tiers (AQ16). The original design engine
  * drew them for every data centre and campus; the React BOM had dropped them.
  */
+import { siteGroups } from '@/lib/site-plan'
 import { describe, it, expect } from 'vitest'
 import type { BOMDevice, UseCase } from '@/types'
 import { buildBOM, buildCabling, buildOptics, validateBOM } from '@/lib/bom'
@@ -38,7 +39,7 @@ describe('which tiers a design has', () => {
   it.each(['dc', 'multisite'] as const)('%s: edge, two firewall layers, DMZ with load balancers, out-of-band', uc => {
     const { tiers, of } = design('', uc)
     for (const t of [...EDGE, 'perimeter-fw', 'load-balancer', 'spine', 'leaf']) expect(tiers, t).toContain(t)
-    for (const t of ['internet-edge', 'perimeter-fw', 'firewall', 'load-balancer', 'dmz-switch']) expect(of(t), t).toHaveLength(2)
+    for (const t of ['internet-edge', 'perimeter-fw', 'firewall', 'load-balancer', 'dmz-switch']) expect(of(t), t).toHaveLength(uc === 'multisite' ? 4 : 2) // a pair per data centre
   })
   it('campus: edge and one firewall layer, until two are chosen', () => {
     const one = design('', 'campus').tiers
@@ -111,7 +112,8 @@ describe.each(CASES)('%s %s perimeter', (vendor, uc) => {
   })
 
   it('both diagrams show every tier and connect the internet to a device', () => {
-    const hld = buildDesignTopology(devices, uc, 'T', configs)
+    // Several sites share one overview; every tier shows when one is chosen (AQ18).
+    const hld = buildDesignTopology(siteGroups(devices)[0], uc, 'T', configs)
     const lld = buildLLDTopology(devices, uc, 'T', configs)
     const want = new Set(devices.map(d => d.subLayer))
     const seen = (names: string[]) => new Set(names.map(n => byHost.get(n)?.subLayer))

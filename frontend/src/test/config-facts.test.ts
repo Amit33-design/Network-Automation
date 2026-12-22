@@ -148,6 +148,8 @@ describe('normalized config facts (AM1)', () => {
     for (const vendor of VENDORS) {
       for (const uc of ['dc', 'campus', 'wan', 'multisite', 'multicloud', 'oran'] as const) {
         const devs = buildDeviceList({ useCase: uc, scale: 'medium', siteCode: 'T', vendorPrefs: [vendor] })
+        // No default picks a vEdge any more (AQ18), but the wizard still offers it.
+        if (uc === 'wan') devs.push({ ...devs.find(d => d.subLayer === 'wan-edge')!, id: 'vedge', vendor: 'Cisco', model: 'vEdge 2000', features: ['SD-WAN'] })
         const cfgs = generateAllConfigs(devs, uc)
         for (const d of devs) {
           // Cloud gateways and hosts have no device CLI (AA1) — nothing to read.

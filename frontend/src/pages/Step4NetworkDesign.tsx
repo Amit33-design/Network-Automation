@@ -1,3 +1,4 @@
+import { siteGroups } from '@/lib/site-plan'
 import { useEffect, useMemo, useState, useRef } from 'react'
 import { useAppStore } from '@/store/useAppStore'
 import { buildBOM, buildCabling, buildOptics, computeTCO, validateBOM } from '@/lib/bom'
@@ -129,13 +130,14 @@ export function genComputedTopology(useCase: string, devices: BOMDevice[], appTy
 
   if (isFabric) {
     const leaves = devices.filter(d => d.subLayer === 'leaf')
-    leaves.forEach((dev, idx) => {
+    // Pair numbers restart at every data centre, as the configured domains do.
+    siteGroups(devices).map(g => g.filter(d => d.subLayer === 'leaf')).forEach(leaves => leaves.forEach((dev, idx) => {
       if (idx % 2 !== 0) return
       const peer = leaves[idx + 1]
       if (!peer) return
       const { pairId, domainId } = haPairInfo(dev, idx)
       mlagPairs.push({ pairId, primary: dev.hostname, secondary: peer.hostname, domainId, tech: tech(dev) })
-    })
+    }))
     if (useCase === 'multisite' && leaves.length > 0) {
       const overlayPlan = fabricOverlay(useCase, devices, appTypes)
       dci = {
@@ -332,8 +334,8 @@ export function Step4NetworkDesign() {
   useEffect(() => { setDevices(generatedDevices) }, [generatedDevices, setDevices])
 
   const bomIssues = useMemo(
-    () => validateBOM(generatedDevices, { useCase, totalEndpoints, bandwidthPerServer, oversubscription, budgetTier }),
-    [generatedDevices, useCase, totalEndpoints, bandwidthPerServer, oversubscription, budgetTier]
+    () => validateBOM(generatedDevices, { useCase, totalEndpoints, bandwidthPerServer, oversubscription, budgetTier, numSites }),
+    [generatedDevices, useCase, totalEndpoints, bandwidthPerServer, oversubscription, budgetTier, numSites]
   )
 
   const useCaseLabel = (useCase && USE_CASE_LABELS[useCase]) || useCase || '—'
@@ -1240,7 +1242,7 @@ export function Step4NetworkDesign() {
                       </thead>
                       <tbody>
                         {computedTopology.mlagPairs.map(p => (
-                          <tr key={p.pairId} className="border-b border-white/5">
+                          <tr key={p.primary} className="border-b border-white/5">
                             <td className={`${tdCls} font-bold text-orange-400`}>#{p.pairId}</td>
                             <td className={`${tdCls} text-gray-300`}>{p.tech}</td>
                             <td className={`${tdCls} font-mono text-xs text-gray-200`}>{p.primary}</td>

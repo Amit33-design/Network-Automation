@@ -196,9 +196,10 @@ describe('Catalyst 9800 pair', () => {
 })
 
 describe('procurement and inputs', () => {
-  it.each(['campus', 'dc', 'multisite'])('a default %s design has a perimeter firewall pair, unless declined', useCase => {
+  // Two data centres is the least a multisite design has; each gets its own pair (AQ18).
+  it.each([['campus', 2], ['dc', 2], ['multisite', 4]])('a default %s design has a perimeter firewall pair, unless declined', (useCase, pair) => {
     const fws = (firewallModel?: string) => buildBOM({ useCase, scale: 'small', siteCode: 'T', totalEndpoints: 500, firewallModel } as never).devices.filter(d => d.subLayer === 'firewall').length
-    expect([fws(), fws('none')]).toEqual([2, 0])
+    expect([fws(), fws('none')]).toEqual([pair, 0])
   })
   it('bills no fibre module into a copper port on a small Cisco site', () => {
     const { cabling, devices } = design('Cisco', { n: 100, budget: 'smb' })

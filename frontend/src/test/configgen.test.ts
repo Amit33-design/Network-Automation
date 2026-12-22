@@ -1100,11 +1100,11 @@ describe('Juniper JunOS eBGP EVPN fabric wiring (group X4)', () => {
   it('eBGP over loopback has local-address + multihop and real neighbors (no placeholders)', () => {
     const c = fabric()
     const spine = c['s1']; const leaf = c['l1']
-    expect(spine).toMatch(/group LEAVES local-address lo0\.0/)
+    expect(spine).toMatch(/group LEAVES local-address 10\.255\.1\.1/)
     expect(spine).toMatch(/group LEAVES multihop/)
     expect(spine).toMatch(/group LEAVES neighbor 10\.255\.2\.1 peer-as 65001/)
     expect(spine).toMatch(/group LEAVES neighbor 10\.255\.2\.2 peer-as 65002/)
-    expect(leaf).toMatch(/group SPINE-RR local-address lo0\.0/)
+    expect(leaf).toMatch(/group SPINE-RR local-address 10\.255\.2\.1/)
     expect(leaf).toMatch(/group SPINE-RR multihop/)
     expect(leaf).toMatch(/group SPINE-RR neighbor 10\.255\.1\.1 peer-as 65000/)
     expect(leaf).not.toMatch(/CHANGE-ME-spine\d?-lo0/)

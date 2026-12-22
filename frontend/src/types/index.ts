@@ -73,6 +73,9 @@ export interface Product {
 export interface BOMDevice {
   id: string
   hostname: string
+  /** 0-based data-centre site in a multisite design (AQ18). Absent elsewhere:
+   *  the whole device list is then one fabric. */
+  site?: number
   role: string
   subLayer: string
   model: string
