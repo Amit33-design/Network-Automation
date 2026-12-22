@@ -1,3 +1,4 @@
+import { dmzSwitchPorts, oobPort, PERIMETER_VLANS } from '@/lib/perimeter'
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, DeviceMetrics, UseCase } from '@/types'
 import { formatUptime } from '@/lib/utils'
@@ -197,6 +198,8 @@ const LAYER_STYLE: Record<string, { color: string; border: string; textColor: st
   'wan-edge':   { color: '#2A1A05', border: '#F59E0B', textColor: '#FCD34D' },
   'corp-fw':    { color: '#3D1010', border: '#F87171', textColor: '#FCA5A5' },
   'edge-fw':    { color: '#3D1E08', border: '#FB923C', textColor: '#FDBA74' },
+  lb:           { color: '#2D1B4E', border: '#C084FC', textColor: '#E9D5FF' },
+  dmz:          { color: '#3D1E08', border: '#FB923C', textColor: '#FDBA74' },
   spine:        { color: '#0E2B5C', border: '#60A5FA', textColor: '#BAE6FD' },
   core:         { color: '#1E0D50', border: '#A78BFA', textColor: '#DDD6FE' },
   distribution: { color: '#082840', border: '#38BDF8', textColor: '#BAE6FD' },
@@ -237,7 +240,7 @@ export const HEALTH_LABEL: Record<HealthStatus, string> = {
 // Baseline CPU% per layer — GPU/spine/core run hotter than access/OOB.
 const HEALTH_BASELINE_CPU: Record<string, number> = {
   gpu: 64, spine: 46, core: 46, leaf: 32, distribution: 30,
-  'corp-fw': 28, 'edge-fw': 28, 'wan-edge': 35, access: 20, wlc: 22, ap: 15, storage: 24, oob: 12, host: 18,
+  'corp-fw': 28, 'edge-fw': 28, lb: 34, dmz: 14, 'wan-edge': 35, access: 20, wlc: 22, ap: 15, storage: 24, oob: 12, host: 18,
   'oran-core': 55, 'oran-cu': 48, 'oran-du': 58, 'oran-fronthaul': 30, 'oran-midhaul': 35, 'oran-ru': 40, 'oran-timing': 10,
 }
 
@@ -369,7 +372,41 @@ interface HldRowSpec {
   layer: string
   label: string
   cap: number
-  group: 'cloud' | 'edge' | 'fabric' | 'compute' | 'ran'
+  group: 'cloud' | 'edge' | 'fabric' | 'compute' | 'ran' | 'mgmt'
+  /** Another tier drawn in the same row. */
+  also?: string
+  /** Outside the bill of materials: the ISP, or hosts the customer attaches. */
+  external?: true
+}
+
+interface ExternalNode { id: string; label: string; detail: string; to: BOMDevice[]; protocol: string; above: boolean }
+
+/** Context the design connects to but does not supply (AQ16). */
+function externalNodes(devices: BOMDevice[], useCase: string, shown: (sub: string) => BOMDevice[], cfgs: Record<string, string>): Record<string, ExternalNode[]> {
+  if (!['dc', 'campus', 'multisite'].includes(useCase)) return {}
+  const out: Record<string, ExternalNode[]> = {}
+  const edge = shown('internet-edge'), fw = shown('firewall')
+  if (edge.length) out['ext-internet'] = edge.map((d, i) => ({ id: `ext-isp${i}`, label: `INTERNET (ISP ${i + 1})`, detail: 'Provider circuit', to: [d], protocol: 'eBGP', above: true }))
+  else if (fw.length) out['ext-internet'] = [{ id: 'ext-isp0', label: 'INTERNET', detail: 'Provider circuits', to: fw, protocol: 'ISP handoff', above: true }]
+  if (useCase === 'campus') {
+    const acc = shown('access'), ap = shown('ap')
+    if (acc.length) out['ext-clients'] = [
+      { id: 'ext-wired', label: 'WIRED CLIENTS', detail: 'PCs, phones, printers', to: acc, protocol: `VLAN ${CAMPUS_VLANS.data.id}`, above: false },
+      ...(ap.length ? [{ id: 'ext-wifi', label: 'WI-FI CLIENTS', detail: 'Laptops, mobiles, IoT', to: ap, protocol: 'Wi-Fi 7', above: false }] : []),
+    ]
+  } else {
+    const leaves = shown('leaf')
+    const pairs: BOMDevice[][] = []
+    for (const l of leaves) {
+      const id = Math.floor(devices.filter(d => d.subLayer === 'leaf').findIndex(d => d.id === l.id) / 2)
+      ;(pairs[id] ??= []).push(l)
+    }
+    if (leaves.length) out['ext-servers'] = pairs.filter(Boolean).map((p, i) => ({
+      id: `ext-srv${i}`, label: 'SERVERS', detail: p.length > 1 ? 'Dual-homed to the pair' : 'Single-homed', to: p,
+      protocol: pairTech(cfgs[p[0].id] ?? '') ? `${pairTech(cfgs[p[0].id] ?? '')} LAG` : 'Server ports', above: false,
+    }))
+  }
+  return out
 }
 
 const HLD_ROWS: HldRowSpec[] = [
@@ -377,6 +414,10 @@ const HLD_ROWS: HldRowSpec[] = [
   { sub: 'cloud-gw',         layer: 'cloud-gw',     label: 'CLOUD GATEWAYS',     cap: 6, group: 'cloud' },
   { sub: 'sdwan-controller', layer: 'core',         label: 'SD-WAN CONTROLLERS', cap: 5, group: 'edge' },
   { sub: 'wan-edge',         layer: 'wan-edge',     label: 'WAN EDGE',           cap: 6, group: 'edge' },
+  { sub: 'ext-internet',     layer: 'internet',     label: 'INTERNET',           cap: 2, group: 'edge', external: true },
+  { sub: 'internet-edge',    layer: 'wan-edge',     label: 'INTERNET EDGE',      cap: 2, group: 'edge' },
+  { sub: 'perimeter-fw',     layer: 'edge-fw',      label: 'PERIMETER FW',       cap: 2, group: 'edge' },
+  { sub: 'dmz-switch',       layer: 'dmz',          label: 'DMZ',                cap: 4, group: 'edge', also: 'load-balancer' },
   { sub: 'firewall',         layer: 'corp-fw',      label: 'FIREWALL',           cap: 2, group: 'edge' },
   { sub: 'core',             layer: 'core',         label: 'CORE',               cap: 2, group: 'fabric' },
   { sub: 'spine',            layer: 'spine',        label: 'SPINE',              cap: 4, group: 'fabric' },
@@ -386,6 +427,8 @@ const HLD_ROWS: HldRowSpec[] = [
   { sub: 'access',           layer: 'access',       label: 'ACCESS',             cap: 6, group: 'fabric' },
   { sub: 'ap',               layer: 'ap',           label: 'ACCESS POINTS',      cap: 6, group: 'fabric' },
   { sub: 'gpu-compute',      layer: 'gpu',          label: 'GPU COMPUTE',        cap: 6, group: 'compute' },
+  { sub: 'ext-servers',      layer: 'host',         label: 'SERVERS',            cap: 4, group: 'compute', external: true },
+  { sub: 'ext-clients',      layer: 'host',         label: 'CLIENTS',            cap: 2, group: 'compute', external: true },
   { sub: 'oran-core',        layer: 'oran-core',    label: '5GC / UPF',          cap: 2, group: 'ran' },
   { sub: 'oran-midhaul',     layer: 'oran-midhaul', label: 'MIDHAUL',            cap: 2, group: 'ran' },
   { sub: 'oran-cu',          layer: 'oran-cu',      label: 'O-CU',               cap: 2, group: 'ran' },
@@ -393,6 +436,7 @@ const HLD_ROWS: HldRowSpec[] = [
   { sub: 'oran-fronthaul',   layer: 'oran-fronthaul', label: 'FRONTHAUL SW',     cap: 4, group: 'ran' },
   { sub: 'oran-du',          layer: 'oran-du',      label: 'O-DU',               cap: 4, group: 'ran' },
   { sub: 'oran-ru',          layer: 'oran-ru',      label: 'O-RU (RADIO)',       cap: 6, group: 'ran' },
+  { sub: 'oob-switch',       layer: 'oob',          label: 'OUT-OF-BAND',        cap: 4, group: 'mgmt' },
 ]
 
 const GROUP_ZONE: Record<HldRowSpec['group'], { fill: string; stroke: string }> = {
@@ -401,6 +445,7 @@ const GROUP_ZONE: Record<HldRowSpec['group'], { fill: string; stroke: string }> 
   fabric:  { fill: 'rgba(29,78,216,0.24)',  stroke: '#1D4ED8' },
   compute: { fill: 'rgba(21,128,61,0.24)',  stroke: '#15803D' },
   ran:     { fill: 'rgba(91,33,182,0.22)',  stroke: '#7C3AED' },
+  mgmt:    { fill: 'rgba(68,64,60,0.30)',   stroke: '#78716C' },
 }
 
 export function buildDesignTopology(
@@ -415,6 +460,11 @@ export function buildDesignTopology(
 
   const pick = (r: HldRowSpec): BOMDevice[] => {
     const all = devices.filter(d => d.subLayer === r.sub)
+    if (r.also) {
+      // Load balancer 1, switch 1, switch 2, load balancer 2: neighbours are cabled.
+      const other = devices.filter(d => d.subLayer === r.also)
+      return [...other.slice(0, 1), ...all.slice(0, 2), ...other.slice(1, 2)]
+    }
     if (r.sub === 'leaf') {
       // The first pairs plus the border pair, so the handoff is visible.
       const head = all.filter(d => !border.has(d.id)).slice(0, Math.max(2, r.cap - border.size))
@@ -422,18 +472,29 @@ export function buildDesignTopology(
     }
     return all.slice(0, r.cap)
   }
+  const external = externalNodes(devices, useCase, sub => pick(HLD_ROWS.find(r => r.sub === sub)!), cfgs)
   const rows = HLD_ROWS
-    .filter(r => devices.some(d => d.subLayer === r.sub))
-    .map(r => ({ r, devs: pick(r), total: devices.filter(d => d.subLayer === r.sub).length }))
+    .filter(r => (r.external ? external[r.sub] : devices.some(d => d.subLayer === r.sub)))
+    .map(r => ({
+      r: r.sub === 'dmz-switch' && !devices.some(d => d.subLayer === 'load-balancer') ? { ...r, label: 'PERIMETER SW' } : r,
+      devs: r.external ? [] : pick(r), total: devices.filter(d => d.subLayer === r.sub || d.subLayer === r.also).length,
+    }))
 
   const ROW_H = 124
   // Clear of the title and subtitle, which sit at the top of the canvas.
   const TOP = 104
-  const yOf = (i: number) => TOP + i * ROW_H
+  // The management row sits lower, leaving room for the east-west rail.
+  const MGMT_GAP = 44
+  const yOf = (i: number) => TOP + i * ROW_H + (rows[i]?.r.group === 'mgmt' ? MGMT_GAP : 0)
   const shown = new Map<string, BOMDevice>()
   const nodes: HLDNode[] = []
   const nodeId = (d: BOMDevice) => `n-${d.id}`
   rows.forEach(({ r, devs }, ri) => {
+    if (r.external) {
+      const xs = xCentered(external[r.sub].length, external[r.sub].length > 2 ? 60 : 200)
+      external[r.sub].forEach((e, i) => nodes.push(mkNode(e.id, e.label, e.detail, r.layer, 'External', '—', '—', xs[i], yOf(ri), { role: 'external' })))
+      return
+    }
     const gap = devs.length > 4 ? 16 : devs.length > 2 ? 40 : 200
     const xs = xCentered(devs.length, gap)
     devs.forEach((d, i) => {
@@ -446,9 +507,9 @@ export function buildDesignTopology(
       const paired = (d.subLayer === 'leaf' && pt) || (d.subLayer === 'distribution' && peerLinkPorts(d).length > 0)
       const peer = paired ? tier[ti % 2 === 0 ? ti + 1 : ti - 1] : undefined
       const fh = d.subLayer === 'distribution' ? fhrpKind(cfg) : undefined
-      nodes.push(mkNode(nodeId(d), d.hostname, d.model, r.layer, d.vendor, lo?.ip ?? '—', '<CHANGE-ME-mgmt-ip>', xs[i], yOf(ri), {
+      nodes.push(mkNode(nodeId(d), d.hostname, d.model, d.subLayer === 'load-balancer' ? 'lb' : r.layer, d.vendor, lo?.ip ?? '—', '<CHANGE-ME-mgmt-ip>', xs[i], yOf(ri), {
         isCloud: d.subLayer.startsWith('cloud-'),
-        haRole: d.subLayer === 'firewall' && tier.length >= 2 ? (ti % 2 === 0 ? 'active' : 'standby') : 'none',
+        haRole: ['firewall', 'perimeter-fw', 'load-balancer'].includes(d.subLayer) && tier.length >= 2 ? (ti % 2 === 0 ? 'active' : 'standby') : 'none',
         asn: configAsn(cfg),
         features: nodeFeatures(d, cfg, facts.get(d.id), border.has(d.id)),
         mlagPairId: peer ? Math.floor(ti / 2) + 1 : undefined,
@@ -471,13 +532,24 @@ export function buildDesignTopology(
   const byPair = new Map<string, { a: BOMDevice; b: BOMDevice; ports: [string, string]; n: number; kind: string }>()
   for (const p of physicalPortMap(devices, uc)) {
     const a = shown.get(p.a.device), b = shown.get(p.b.device)
-    if (!a || !b) continue
+    if (!a || !b || p.kind === 'oob') continue
+    // With a perimeter firewall between them, the edge routers are drawn on it:
+    // the switch only carries the OUTSIDE VLAN the two share.
+    if (p.kind === 'perimeter' && a.subLayer === 'internet-edge' && devices.some(d => d.subLayer === 'perimeter-fw')) continue
     const key = [a.id, b.id].sort().join('|') + '|' + p.kind
     const e = byPair.get(key)
     if (e) e.n++
     else byPair.set(key, { a, b, ports: [p.a.iface, p.b.iface], n: 1, kind: p.kind })
   }
+  const rowOf = (d: BOMDevice) => rows.findIndex(x => x.devs.includes(d))
   const links: HLDLink[] = []
+  for (const { r } of rows) for (const e of external[r.sub] ?? []) {
+    for (const d of e.to) links.push(e.above ? mkLink(e.id, nodeId(d), '', e.protocol) : mkLink(nodeId(d), e.id, '', e.protocol))
+  }
+  const pfws = rows.find(x => x.r.sub === 'perimeter-fw')?.devs ?? []
+  if (pfws.length) for (const r of rows.find(x => x.r.sub === 'internet-edge')?.devs ?? []) {
+    for (const f of pfws) links.push(mkLink(nodeId(r), nodeId(f), '', `VLAN ${PERIMETER_VLANS.outside.id} ${PERIMETER_VLANS.outside.name}`))
+  }
   const linked = new Set<string>()
   const tierLinked = new Set<string>()
   for (const { a, b, ports, n, kind } of byPair.values()) {
@@ -486,6 +558,17 @@ export function buildDesignTopology(
     const va = fabricInterfaceView(a, devices, uc)
     const subnet = va.find(v => v.peer === b.hostname && v.ip.includes('.'))?.ip
       ?? fabricInterfaceView(b, devices, uc).find(v => v.peer === a.hostname && v.ip.includes('.'))?.ip ?? ''
+    if (kind === 'perimeter') {
+      // `b` is the switch. Draw top to bottom, or left to right in one row.
+      const vlans = [...new Set(dmzSwitchPorts(b, devices, uc).filter(x => x.peer.id === a.id).map(x => x.vlan.id))]
+      const same = rowOf(a) === rowOf(b)
+      const flip = same ? nodes.find(x => x.id === nodeId(a))!.x > nodes.find(x => x.id === nodeId(b))!.x : rowOf(a) > rowOf(b)
+      const [u, v, pu, pv] = flip ? [b, a, ports[1], ports[0]] : [a, b, ports[0], ports[1]]
+      links.push(mkLink(nodeId(u), nodeId(v), speed, vlans.length > 1 ? `${vlans.length} VLANs` : `VLAN ${vlans[0]}`, pu, pv, '', { isHaSync: same }))
+      linked.add([a.id, b.id].sort().join('|'))
+      tierLinked.add([a.subLayer, b.subLayer].sort().join('|'))
+      continue
+    }
     const protocol = kind === 'fabric' ? `${underlayShort}`
       : kind === 'firewall' ? 'Transit VLAN'
       : kind === 'peer-link' ? `${pairTech(cfgs[a.id] ?? '') ?? 'HA'} peer-link`
@@ -500,8 +583,8 @@ export function buildDesignTopology(
   }
   // HA control link between firewall cluster members (AN10).
   const fws = rows.find(x => x.r.sub === 'firewall')?.devs ?? []
-  for (let i = 0; i + 1 < fws.length; i += 2) {
-    links.push(mkLink(nodeId(fws[i]), nodeId(fws[i + 1]), '', 'HA control / state sync', '', '', '', { isHaSync: true }))
+  for (const tier of [fws, pfws]) for (let i = 0; i + 1 < tier.length; i += 2) {
+    links.push(mkLink(nodeId(tier[i]), nodeId(tier[i + 1]), '', 'HA control / state sync', '', '', '', { isHaSync: true }))
   }
   // Tier pairs the BOM cables that no configured port already drew.
   for (const c of LAYER_ADJACENCY) {
@@ -539,13 +622,14 @@ export function buildDesignTopology(
   const groups = [...new Set(rows.map(x => x.r.group))]
   for (const g of groups) {
     const idx = rows.map((x, i) => (x.r.group === g ? i : -1)).filter(i => i >= 0)
-    const label = g === 'cloud' ? 'CLOUD' : g === 'edge' ? 'EDGE / PERIMETER' : g === 'compute' ? 'COMPUTE' : g === 'ran' ? 'RAN' : fabricLabel
+    const label = g === 'cloud' ? 'CLOUD' : g === 'edge' ? 'EDGE / PERIMETER' : g === 'compute' ? 'COMPUTE' : g === 'ran' ? 'RAN' : g === 'mgmt' ? 'MANAGEMENT' : fabricLabel
     const sub = g === 'fabric' ? caption
-      : g === 'edge' ? (fws.length ? 'Firewall HA cluster · routed handoff' : 'WAN transport')
+      : g === 'edge' ? (pfws.length ? 'Two firewall layers with a DMZ between them' : fws.length ? 'Firewall HA cluster · routed handoff' : 'WAN transport')
       : g === 'cloud' ? 'Provider-managed · Terraform'
-      : g === 'compute' ? 'Hosts attached to the leaves'
+      : g === 'compute' ? (useCase === 'campus' ? 'Attached to the access layer' : 'Hosts attached to the leaves')
+      : g === 'mgmt' ? `Management ports of ${devices.filter(d => oobPort(d)).length} devices, off the production network`
       : `eCPRI VLAN ${ORAN_FRONTHAUL_VLAN} · PTP domain ${ORAN_PTP_DOMAIN}`
-    zones.push({ id: `z-${g}`, label, sublabel: sub, yStart: yOf(idx[0]) - ROW_H / 2 + 6, yEnd: yOf(idx[idx.length - 1]) + ROW_H / 2 + 6, ...GROUP_ZONE[g], icon: '' })
+    zones.push({ id: `z-${g}`, label, sublabel: sub, yStart: yOf(idx[0]) - ROW_H / 2 + 6, yEnd: yOf(idx[idx.length - 1]) + ROW_H / 2 + 6 + (rows[idx[idx.length - 1] + 1]?.r.group === 'mgmt' ? MGMT_GAP : 0), ...GROUP_ZONE[g], icon: '' })
   }
   const fabricIdx = rows.map((x, i) => (x.r.group === 'fabric' ? i : -1)).filter(i => i >= 0)
   const regions: TopoRegion[] = fabricIdx.length
@@ -558,7 +642,7 @@ export function buildDesignTopology(
   }))
   const borderIds = nodes.filter(n => border.has(n.id.slice(2))).map(n => n.id)
   const nodeGroups: NodeGroup[] = borderIds.length ? [{ id: 'g-border', nodeIds: borderIds, label: 'BORDER LEAF', color: '#F87171' }] : []
-  const lastY = yOf(Math.max(0, rows.length - 1))
+  const lastY = yOf(Math.max(0, rows.filter(x => x.r.group !== 'mgmt').length - 1))
   const traffic: TrafficAxis[] = rows.length > 1 ? [
     { id: 'tr-ns', axis: 'ns', label: 'NORTH–SOUTH', color: '#F87171', at: LEFT_W + 14, from: yOf(0), to: lastY },
     ...(fabricIdx.length ? [{ id: 'tr-ew', axis: 'ew' as const, label: 'EAST–WEST', color: '#38BDF8', at: lastY + NH + 24, from: LEFT_W + 40, to: SVG_W - 40 }] : []),
@@ -572,7 +656,7 @@ export function buildDesignTopology(
   const candidates: PacketFlow[] = [
     { id: 'ns', icon: '⬇', label: 'North–South', color: '#F59E0B', animDur: 2.2,
       desc: 'Perimeter → border leaf → spine → leaf (the configured firewall handoff path)',
-      nodeSeq: [id(first('firewall')), id(leaves.find(l => border.has(l.id))), id(first('spine')), id(leaves[0])] },
+      nodeSeq: [...(first('perimeter-fw') ? [id(first('internet-edge')), id(first('perimeter-fw')), id(rows.find(x => x.r.sub === 'dmz-switch')?.devs.find(d => d.subLayer === 'dmz-switch'))] : []), id(first('firewall')), id(leaves.find(l => border.has(l.id))), id(first('spine')), id(leaves[0])] },
     { id: 'ew', icon: '↔', label: 'East–West', color: '#3B82F6', animDur: 1.8,
       desc: 'Leaf → spine → leaf in another pair',
       nodeSeq: [id(leaves[0]), id(first('spine')), id(otherPairLeaf)] },
@@ -597,12 +681,12 @@ export function buildDesignTopology(
   ]
   const flows = candidates.filter(f => f.nodeSeq.every(Boolean) && new Set(f.nodeSeq).size === f.nodeSeq.length)
 
-  const counts = rows.map(x => `${x.total} ${x.r.label.toLowerCase()}${x.total > x.devs.length ? ` (showing ${x.devs.length})` : ''}`)
+  const counts = rows.filter(x => !x.r.external).map(x => `${x.total} ${x.r.label.toLowerCase()}${x.total > x.devs.length ? ` (showing ${x.devs.length})` : ''}`)
   return {
     nodes, links, zones, flows, tiers, regions, groups: nodeGroups, traffic,
     title: `${(USE_CASE_TITLE[useCase] ?? 'Network')} HLD${sc ? ` — ${sc}` : ''}`,
     subtitle: [counts.join(' · '), caption].filter(Boolean).join(' · '),
-    svgH: Math.max(rows.length, 1) * ROW_H + TOP + 70,
+    svgH: Math.max(rows.length, 1) * ROW_H + TOP + 70 + (groups.includes('mgmt') ? MGMT_GAP : 0),
   }
 }
 

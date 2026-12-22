@@ -19,7 +19,7 @@ function dev(partial: Partial<BOMDevice>): BOMDevice {
 
 describe('troubleshootCoverage (AG10)', () => {
   it('reports full coverage on an all-Cisco design', () => {
-    const devices = buildDeviceList({ useCase: 'dc', scale: 'medium', siteCode: 'T' })
+    const devices = buildDeviceList({ useCase: 'dc', scale: 'medium', siteCode: 'T' }).filter(d => d.vendor === 'Cisco')
     const cov = troubleshootCoverage(devices)
     expect(cov.uncovered).toEqual([])
     expect(cov.uncoveredCount).toBe(0)

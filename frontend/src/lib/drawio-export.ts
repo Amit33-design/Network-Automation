@@ -29,6 +29,9 @@ const SHAPE: Record<string, string> = {
   access: 'mxgraph.cisco.switches.catalyst_702x_702x',
   firewall: 'mxgraph.cisco.firewalls.firewall',
   'wan-edge': 'mxgraph.cisco.routers.router',
+  'internet-edge': 'mxgraph.cisco.routers.router',
+  'perimeter-fw': 'mxgraph.cisco.firewalls.firewall',
+  'load-balancer': 'mxgraph.cisco.switches.content_switch',
   wlc: 'mxgraph.cisco.wireless.wlan_controller',
   ap: 'mxgraph.cisco.wireless.wireless_transport',
   'gpu-compute': 'mxgraph.cisco.servers.standard_server',
@@ -45,6 +48,11 @@ const COLOR: Record<string, string> = {
   access: '#f8cecc',
   firewall: '#e1d5e7',
   'wan-edge': '#ffe6cc',
+  'internet-edge': '#ffe6cc',
+  'perimeter-fw': '#f8cecc',
+  'dmz-switch': '#ffe6cc',
+  'load-balancer': '#e1d5e7',
+  'oob-switch': '#f5f5f5',
   wlc: '#d5e8d4',
   ap: '#f5f5f5',
   'gpu-compute': '#f5f5f5',
@@ -58,9 +66,10 @@ const COLOR: Record<string, string> = {
  * tiers rather than being dropped, so a new subLayer still appears.
  */
 const ROW_ORDER = [
+  'internet-edge', 'perimeter-fw', 'dmz-switch', 'load-balancer',
   'firewall', 'wan-edge', 'core', 'spine', 'cloud-transit', 'cloud-gw',
   'distribution', 'wlc', 'leaf', 'access', 'ap', 'oran-cu', 'oran-du', 'oran-fronthaul',
-  'oran-ru', 'gpu-compute',
+  'oran-ru', 'gpu-compute', 'oob-switch',
 ]
 
 const ROW_HEIGHT = 140

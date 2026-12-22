@@ -128,7 +128,7 @@ describe('NETCONF capability (AK1)', () => {
   })
 
   it('counts coverage against a real BOM and names the alternatives', () => {
-    const devices = buildDeviceList({ useCase: 'campus', scale: 'medium', siteCode: 'T', vendorPrefs: ['Fortinet'] })
+    const devices = buildDeviceList({ useCase: 'campus', scale: 'medium', siteCode: 'T', vendorPrefs: ['Fortinet'] }).filter(d => d.vendor === 'Fortinet')
     const cov = netconfCoverage(devices)
     expect(devices.length).toBeGreaterThan(0)
     expect(cov.supported).toEqual([])

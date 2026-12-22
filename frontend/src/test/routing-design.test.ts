@@ -19,8 +19,8 @@ describe('routing table', () => {
   it.each(FABRIC)('%s DC: every row is a device, its ASN is in its config, its peers are devices', vendor => {
     const { devices, configs, r } = design('dc', vendor)
     const byHost = new Map(devices.map(d => [d.hostname, d]))
-    expect(r.bgpRows.length).toBe(devices.filter(d => d.subLayer === 'spine' || d.subLayer === 'leaf').length)
-    for (const row of r.bgpRows) {
+    expect(r.bgpRows.length).toBe(devices.filter(d => ['spine', 'leaf', 'internet-edge'].includes(d.subLayer)).length)
+    for (const row of r.bgpRows.filter(x => x.layer !== 'Internet edge')) {
       const dev = byHost.get(row.device)
       expect(dev, row.device).toBeDefined()
       expect(configs[dev!.id]).toMatch(new RegExp(`\\b${row.asn}\\b`))
@@ -41,7 +41,8 @@ describe('routing table', () => {
     for (const v of ['Cisco', 'Arista', 'Juniper', 'Fortinet', 'HPE Aruba', 'Extreme Networks']) {
       const { r } = design('campus', v)
       expect(r.ospfRows.map(o => [o.area, o.type]), v).toEqual([['0 (Backbone)', 'Normal']])
-      expect(r.bgpRows, v).toEqual([])
+      // The only BGP in a campus is at the internet edge.
+      expect(new Set(r.bgpRows.map(b => b.layer)), v).toEqual(new Set(['Internet edge']))
     }
   })
 

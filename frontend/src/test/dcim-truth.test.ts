@@ -74,7 +74,7 @@ describe('DCIM cable plant lands on configured interfaces (AP1)', () => {
   it.each(['dc', 'multisite'] as const)('%s: firewall cables land only on the border leaves the configs wire', uc => {
     const { devices, cables, byHost } = design('Cisco', uc)
     const border = new Set(borderLeaves(devices).map(d => d.hostname))
-    const fwCables = cables.filter(c => byHost.get(c.a.device)!.subLayer === 'firewall' || byHost.get(c.b.device)!.subLayer === 'firewall')
+    const fwCables = cables.filter(c => [c.a, c.b].some(e => byHost.get(e.device)!.subLayer === 'firewall') && ![c.a, c.b].some(e => ['dmz-switch', 'oob-switch'].includes(byHost.get(e.device)!.subLayer)))
     expect(fwCables.length).toBeGreaterThan(0)
     for (const c of fwCables) {
       const sw = byHost.get(c.a.device)!.subLayer === 'firewall' ? c.b.device : c.a.device

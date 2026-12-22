@@ -43,7 +43,7 @@ describe('ztpPlatform — vendor + model → platform', () => {
     for (const p of Object.keys(ZTP_VENDOR_PROFILES) as ZTPPlatform[]) {
       const prof = ZTP_VENDOR_PROFILES[p]
       expect(prof.method).toBeTruthy()
-      expect(prof.dhcpVendorClass).toBeTruthy()
+      if (prof.method !== 'Manual') expect(prof.dhcpVendorClass).toBeTruthy()
       expect(prof.platform).toBe(p)
     }
   })
@@ -279,7 +279,7 @@ describe('Day-0 and Day-N agree on the management VRF', () => {
   // VRF change, and Cumulus/Junos re-home the default route.
   const vrf: Partial<Record<ZTPPlatform, (cfg: string) => string | null>> = {
     eos: c => /^interface Management1\n/m.test(c) ? (c.match(/^interface Management1\n(?:[ \t]+.*\n)*?[ \t]+vrf (\S+)/m)?.[1] ?? 'default') : null,
-    junos: c => /^set interfaces (?:fxp0|em0|me0) /m.test(c) ? (/^set system management-instance$/m.test(c) ? 'mgmt_junos' : 'default') : null,
+    junos: c => /^set interfaces (?:fxp0|em0|me0|re0:mgmt-0) /m.test(c) ? (/^set system management-instance$/m.test(c) ? 'mgmt_junos' : 'default') : null,
     cumulus: c => /interface eth0 ip address/.test(c) ? (c.match(/nv set interface eth0 ip vrf (\S+)/)?.[1] ?? 'default') : null,
     nxos: c => /^interface mgmt0\n/m.test(c) ? (c.match(/^interface mgmt0\n(?:\s+.*\n)*?\s+vrf member (\S+)/m)?.[1] ?? 'default') : null,
   }

@@ -62,7 +62,7 @@ const design = (useCase: UseCase, endpoints = 512) => {
  */
 function carries(cfg: string, layer: string, ip: string): boolean {
   if (stripComments(cfg).includes(ip)) return true
-  return layer === 'Firewall' && cfg.includes(`ip=${ip}/`)
+  return /firewall/i.test(layer) && cfg.includes(`ip=${ip}/`)
 }
 
 describe('IPAM export vs generated configs (AF3)', () => {
@@ -134,7 +134,7 @@ describe('IPAM export vs generated configs (AF3)', () => {
     const owners = new Map<string, string[]>()
     for (const d of devices) {
       const m = /interface Vlan99[\s\S]{0,120}?ip address (\S+)/.exec(configs[d.id] ?? '')
-      if (!m) continue
+      if (!m || m[1].startsWith('<')) continue
       owners.set(m[1], [...(owners.get(m[1]) ?? []), d.hostname])
     }
     expect(owners.size, 'no device configured a mgmt SVI').toBeGreaterThan(2)

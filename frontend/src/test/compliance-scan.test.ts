@@ -12,7 +12,7 @@ const BASE_STATE: AppState = {
   siteCode: 'TST',
   scale: 'medium',
   redundancy: 'dual',
-  campusTopology: '',
+  campusTopology: '', perimeterDesign: '',
   campusWireless: '',
   linkDistances: { 'spine-leaf': 100, 'dist-access': 50, 'core-dist': 200, 'wan-edge': 5000 },
   // AJ2 — this fixture is named "a well-configured design" and is used by the

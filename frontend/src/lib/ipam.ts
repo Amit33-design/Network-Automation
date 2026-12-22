@@ -1,3 +1,4 @@
+import { OOB_VLAN, PERIMETER_VLANS, perimeterView } from '@/lib/perimeter'
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, campusBlocks, campusMgmtIp, campusCores, campusCoreLoopback, coreInterconnect, CORE_ICL, WLAN_VLANS, wirelessControl, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
 
@@ -103,6 +104,18 @@ export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
     rows.push({ device: `… +${leaves.length - 10} more`, layer: 'Leaf', iface: '—', ip: `${roleIp('10.255.2.1', RoleSlot.LeafLoopback, 10)} – ${roleIp('10.255.2.1', RoleSlot.LeafLoopback, leaves.length - 1)}`, prefix: '/32', purpose: 'Same scheme continues' })
   }
 
+  // AQ16: perimeter tiers, from the allocators their configs use.
+  const LABEL: Record<string, string> = { 'internet-edge': 'Internet edge', 'perimeter-fw': 'Perimeter firewall', firewall: 'Firewall', 'load-balancer': 'Load balancer' }
+  const shared = new Set<string>()
+  for (const d of devices.filter(x => LABEL[x.subLayer])) {
+    for (const v of perimeterView(d, devices, useCase as UseCase)) {
+      const m = /^(\d+(?:\.\d+){3})[/:](\d+)$/.exec(v.ip)
+      if (!m || shared.has(m[1])) continue
+      shared.add(m[1])
+      rows.push({ device: d.hostname, layer: LABEL[d.subLayer], iface: v.name, ip: m[1], prefix: v.ip.includes('/') ? `/${m[2]}` : '/32',
+        purpose: d.subLayer === 'internet-edge' ? 'Router-ID' : d.subLayer === 'load-balancer' ? 'DMZ' : 'Floating address of the HA cluster' })
+    }
+  }
   devices.filter(d => d.subLayer === 'core').forEach((d, i, all) => {
     rows.push({ device: d.hostname, layer: 'Core', iface: 'Loopback0', ip: campusCoreLoopback(i), prefix: '/32', purpose: `Router-ID and management source · core ${i + 1} of ${all.length}` })
     const icl = coreInterconnect(d, devices)
@@ -148,7 +161,17 @@ export function genVLANs(useCase: string, devices: BOMDevice[] = [], appTypes: A
       { id: WLAN_VLANS.wlc.id, name: WLAN_VLANS.wlc.name, subnet: WLAN_VLANS.wlc.subnet, gw: WLAN_VLANS.wlc.vip, dhcp: 'Static', purpose: 'Wireless controller management', layer: 'mgmt' },
     ] : []),
   ]
-  return [...genVLANsBase(useCase, devices, appTypes), ...wireless, ...core, ...transit]
+  const has = (sub: string) => devices.some(d => d.subLayer === sub)
+  const V = PERIMETER_VLANS
+  const perimeter: VLANRow[] = [
+    ...(has('dmz-switch') ? [
+      { id: V.outside.id, name: V.outside.name, subnet: '<CHANGE-ME-public-prefix>', gw: '<CHANGE-ME-outside-gateway> (edge router pair)', dhcp: 'Static', purpose: 'Internet edge routers to the firewall outside', layer: 'fw' },
+      { id: V.dmz.id, name: V.dmz.name, subnet: V.dmz.subnet, gw: '10.96.10.1 (firewall)', dhcp: 'Static', purpose: 'Published services and load balancers', layer: 'fw' },
+    ] : []),
+    ...(has('perimeter-fw') ? [{ id: V.transit.id, name: V.transit.name, subnet: V.transit.subnet, gw: '10.96.20.1 (perimeter firewall)', dhcp: 'Static', purpose: 'Between the two firewall layers', layer: 'fw' }] : []),
+    ...(has('oob-switch') && useCase !== 'campus' ? [{ id: OOB_VLAN.id, name: OOB_VLAN.name, subnet: '<CHANGE-ME-oob-subnet>', gw: '<CHANGE-ME-oob-gateway>', dhcp: 'ZTP reservations', purpose: 'Device management ports', layer: 'mgmt' }] : []),
+  ]
+  return [...genVLANsBase(useCase, devices, appTypes), ...wireless, ...core, ...transit, ...perimeter]
 }
 
 function genVLANsBase(useCase: string, devices: BOMDevice[], appTypes: AppType[]): VLANRow[] {

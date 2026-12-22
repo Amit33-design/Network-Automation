@@ -13,6 +13,7 @@
 
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { applyPolicies } from '@/lib/policies'
+import { firewallEdge, LB_ADDR, PERIMETER_VLANS, perimeterConfig, perimeterPortMap, perimeterView } from '@/lib/perimeter'
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
 
@@ -87,7 +88,7 @@ ip ssh server login-grace-time 60
  * syslog twice from two different interfaces — and the routers that used it
  * (ISR firewall, WAN edge) defined neither interface.
  */
-function mgmtBlock(hostname: string, src: string): string {
+export function mgmtBlock(hostname: string, src: string): string {
   return `
 ! ── MANAGEMENT ──────────────────────────────────────────────────────────────────
 hostname ${hostname}
@@ -670,15 +671,22 @@ export function isBorderLeaf(dev: BOMDevice, allDevices: BOMDevice[]): boolean {
 export interface FirewallCluster { index: number; members: BOMDevice[] }
 
 export function firewallClusters(allDevices: BOMDevice[]): FirewallCluster[] {
-  const fws = allDevices.filter(d => d.subLayer === 'firewall')
+  return clustersIn(allDevices, 'firewall', 0)
+}
+
+function clustersIn(allDevices: BOMDevice[], sub: string, base: number): FirewallCluster[] {
+  const fws = allDevices.filter(d => d.subLayer === sub)
   const out: FirewallCluster[] = []
-  for (let i = 0; i < fws.length; i += 2) out.push({ index: out.length, members: fws.slice(i, i + 2) })
+  for (let i = 0; i < fws.length; i += 2) out.push({ index: base + out.length, members: fws.slice(i, i + 2) })
   return out
 }
 
 /** The cluster a firewall belongs to, and its position in it (0 = preferred active). */
 export function clusterOf(fw: BOMDevice, allDevices: BOMDevice[]): { cluster: FirewallCluster; member: number } | undefined {
-  for (const c of firewallClusters(allDevices)) {
+  // Perimeter clusters number on from the internal ones: both sit on the
+  // transit VLAN, where a shared HA group id would mean a shared virtual MAC.
+  const own = firewallClusters(allDevices)
+  for (const c of fw.subLayer === 'perimeter-fw' ? clustersIn(allDevices, 'perimeter-fw', own.length) : own) {
     const m = c.members.findIndex(d => d.id === fw.id)
     if (m >= 0) return { cluster: c, member: m }
   }
@@ -884,11 +892,14 @@ export function fabricInterfaceView(dev: BOMDevice, allDevices: BOMDevice[], use
     } else if (dev.subLayer === 'oran-midhaul') {
       out.push({ name: 'Loopback0', ip: `${ipAdd('10.250.1.0', tierIdx + 1)}/32`, kind: 'loopback' })
     }
-  } else if (dev.subLayer === 'firewall') {
+  } else if (dev.subLayer === 'firewall' || dev.subLayer === 'perimeter-fw') {
+    out.push(...perimeterView(dev, allDevices, useCase))
     // AN10: the floating inside address of the HA cluster, one per switch.
     firewallHandoffs(dev, allDevices, useCase).forEach((h, i) => {
       out.push({ name: firewallInsideIf(dev, i), ip: `${h.fwIp}/${FW_HANDOFF_PREFIX}`, peer: h.peer.hostname, kind: 'handoff' })
     })
+  } else {
+    out.push(...perimeterView(dev, allDevices, useCase))
   }
   return out
 }
@@ -940,6 +951,12 @@ export function handoffPeers(allDevices: BOMDevice[], useCase: UseCase | '' = ''
  * so every /31 the fabric configured pointed at an address nothing held.
  */
 export function firewallHandoffs(fw: BOMDevice, allDevices: BOMDevice[], useCase: UseCase | '' = ''): FirewallHandoff[] {
+  if (fw.subLayer === 'perimeter-fw') {
+    // AQ16: its inside is the transit segment to the internal firewall.
+    const peer = allDevices.find(d => d.subLayer === 'firewall')
+    const t = PERIMETER_VLANS.transit
+    return peer ? [{ peer, peerIp: firewallEdge(peer, allDevices).outside!.ip, fwIp: ipAdd('10.96.20.0', 1), fwStandbyIp: ipAdd('10.96.20.0', 2), vlan: t.id, net: '10.96.20.0', peerPort: 0 }] : []
+  }
   const { role, peers } = handoffPeers(allDevices, useCase)
   const out: FirewallHandoff[] = []
   for (const peer of peers) {
@@ -977,7 +994,7 @@ export function firewallMemberPort(fw: BOMDevice, allDevices: BOMDevice[], i: nu
 export interface PortPair {
   a: PortEnd
   b: PortEnd
-  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host'
+  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob'
 }
 /**
  * One end of a cabled pair. `unconfigured` marks an end the config engine
@@ -1113,6 +1130,7 @@ export function physicalPortMap(allDevices: BOMDevice[], useCase: UseCase | '' =
       })
     }
   }
+  out.push(...perimeterPortMap(allDevices, useCase))
   return out
 }
 
@@ -1123,7 +1141,7 @@ export function firewallInsideNets(useCase: UseCase | '' = '', allDevices: BOMDe
         { cidr: '10.10.0.0/16',  net: '10.10.0.0',  mask: '255.255.0.0', label: 'tenant subnets' },
         { cidr: '10.255.0.0/16', net: '10.255.0.0', mask: '255.255.0.0', label: 'fabric loopbacks' },
       ]
-    : (peer && peer.subLayer !== 'core' ? [campusBlockOf(peer, allDevices)] : campusBlocks(allDevices)).flatMap(({ id, mgmt }) => {
+    : (peer && peer.subLayer === 'distribution' ? [campusBlockOf(peer, allDevices)] : campusBlocks(allDevices)).flatMap(({ id, mgmt }) => {
         // Each block's networks are reached only through its own pair.
         const p = id === 1 ? 'site' : `block${id}`
         return [
@@ -1373,6 +1391,8 @@ export interface AddressRange {
 }
 
 export const ADDRESS_PLAN: AddressRange[] = [
+  { label: 'PERIMETER',          prefix: '10.96.0.0/16',  purpose: 'DMZ (10.96.10.0/24: firewall .1, load balancers .10-.12, VIPs from .100) and the transit between the two firewall layers (10.96.20.0/29) (AQ16)',
+    useCases: ['dc', 'campus', 'multisite'] },
   { label: 'FIREWALL HA LINKS',  prefix: '10.97.0.0/16',  purpose: 'Back-to-back control (HA1) and sync (HA2) /30s between the units of a firewall HA cluster (AN10)' },
   { label: 'FIREWALL HANDOFF',   prefix: '10.98.0.0/16',  purpose: '/29 per switch × firewall HA cluster: switch SVI .1, floating firewall .2, standby .3 (AN10)' },
   { label: 'P2P FABRIC LINKS',   prefix: '10.99.0.0/16',  purpose: '/31 per leaf↔spine link, flat index (Z7); in a campus, per distribution↔core link (AQ14)' },
@@ -1385,7 +1405,7 @@ export const ADDRESS_PLAN: AddressRange[] = [
     useCases: ['oran'] },
   { label: 'MLAG PEERING',       prefix: '10.253.0.0/16', purpose: '/31 per MLAG pair across the peer-link (Z7)' },
   { label: 'VTEP / vPC VIP',     prefix: '10.254.0.0/16', purpose: 'Anycast VTEP source and vPC virtual IP (X7)' },
-  { label: 'LOOPBACKS + MGMT SVI', prefix: '10.255.0.0/16', purpose: 'Router-IDs (spine .1.x, leaf .2.x, campus .3.x, WAN edge .4.x, campus core .5.x) and the campus management SVIs (wireless controllers .98.x; one /24 per distribution block from .99.0, gateway .254)' },
+  { label: 'LOOPBACKS + MGMT SVI', prefix: '10.255.0.0/16', purpose: 'Router-IDs (spine .1.x, leaf .2.x, campus .3.x, WAN edge .4.x, campus core .5.x, internet edge .6.x) and the campus management SVIs (wireless controllers .98.x; one /24 per distribution block from .99.0, gateway .254)' },
   { label: 'TENANT / SERVER',    prefix: '10.10.0.0/16',  purpose: 'Anycast gateway and tenant subnets behind the fabric; also the SD-WAN system-ip block at 10.10.101.x' },
 ]
 
@@ -1398,6 +1418,7 @@ export const RoleSlot = {
   CampusMgmt:     5,
   WanLoopback:    6,
   CoreLoopback:   7,
+  EdgeLoopback:   8,
 } as const
 type RoleSlot = (typeof RoleSlot)[keyof typeof RoleSlot]
 
@@ -2317,7 +2338,7 @@ interface nve1
  * switch never defined, and emitted `hostname` twice. Every service here is
  * pinned to `vrf MGMT` with `Management1` (Z5b/A3-3).
  */
-function eosMgmtBlock(): string {
+export function eosMgmtBlock(): string {
   return `! ── MANAGEMENT ──────────────────────────────────────────────────────────────
 ip domain-name <CHANGE-ME-domain.example.com>
 ip name-server <CHANGE-ME-dns-ip>
@@ -2773,6 +2794,18 @@ interface ${aristaIf(dev, 1)}-${ports}
    service-profile GPU-LOSSLESS${markTcp ? '\n   service-policy type qos input PM-STORAGE-MARK' : ''}`
 }
 
+/**
+ * Management port by platform. Every Junos config used fxp0, which exists on
+ * MX and SRX only: QFX and EX4650 have em0, other EX me0, and Junos OS Evolved
+ * switches (QFX5130 and later) re0:mgmt-0.
+ */
+export function junosMgmtIf(model: string): string {
+  if (/QFX5(?:13|22|23|24|7)/i.test(model)) return 're0:mgmt-0'
+  if (/QFX|EX46/i.test(model)) return 'em0'
+  if (/\bEX\d/i.test(model)) return 'me0'
+  return 'fxp0'
+}
+
 // ── Juniper QFX ───────────────────────────────────────────────────────────────
 
 // Junos RoCEv2 / DCB lossless block for GPU/AI fabrics — PFC on the RDMA
@@ -2863,11 +2896,11 @@ set system ntp server <CHANGE-ME-ntp-primary> prefer
 set system ntp server <CHANGE-ME-ntp-secondary>
 !
 # ── MANAGEMENT ──────────────────────────────────────────────────────────────
-set interfaces fxp0 unit 0 description "OOB-MANAGEMENT"
-set interfaces fxp0 unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
+set interfaces ${junosMgmtIf(dev.model)} unit 0 description "OOB-MANAGEMENT"
+set interfaces ${junosMgmtIf(dev.model)} unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
 # Z5b/J3-4: the OOB default used to sit in inet.0 — a DATA-PLANE default route
 # pointed out the management port, so any unresolved production traffic was
-# sent to the OOB network. The management-instance knob puts fxp0 and its
+# sent to the OOB network. The management-instance knob puts ${junosMgmtIf(dev.model)} and its
 # default route in the dedicated mgmt_junos routing instance instead.
 set system management-instance
 set routing-instances mgmt_junos routing-options static route 0.0.0.0/0 next-hop <CHANGE-ME-oob-gateway>
@@ -3015,11 +3048,11 @@ set system ntp server <CHANGE-ME-ntp-primary> prefer
 set system ntp server <CHANGE-ME-ntp-secondary>
 !
 # ── MANAGEMENT ──────────────────────────────────────────────────────────────
-set interfaces fxp0 unit 0 description "OOB-MANAGEMENT"
-set interfaces fxp0 unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
+set interfaces ${junosMgmtIf(dev.model)} unit 0 description "OOB-MANAGEMENT"
+set interfaces ${junosMgmtIf(dev.model)} unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
 # Z5b/J3-4: the OOB default used to sit in inet.0 — a DATA-PLANE default route
 # pointed out the management port, so any unresolved production traffic was
-# sent to the OOB network. The management-instance knob puts fxp0 and its
+# sent to the OOB network. The management-instance knob puts ${junosMgmtIf(dev.model)} and its
 # default route in the dedicated mgmt_junos routing instance instead.
 set system management-instance
 set routing-instances mgmt_junos routing-options static route 0.0.0.0/0 next-hop <CHANGE-ME-oob-gateway>
@@ -3139,16 +3172,36 @@ function ciscoFtdFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
   // AN10: the switch SVI owns .1 of each /29, the HA pair's active address .2
   // and its standby address .3 — read from the peers' plans.
   const handoffs = firewallHandoffs(dev, allDevices, useCase)
+  const e = firewallEdge(dev, allDevices)
   const where = clusterOf(dev, allDevices)
   const ha = where && where.cluster.members.length === 2 ? where : undefined
   const handoffLines = handoffs.length
-    ? handoffs.map((h, pi) => `!   Ethernet1/${2 + pi}  zone=INSIDE  ip=${h.fwIp}/${FW_HANDOFF_PREFIX}${ha ? `  standby=${h.fwStandbyIp}` : ''}  ← ${h.peer.hostname} (fabric handoff, VLAN ${h.vlan})`).join('\n')
+    ? handoffs.map((h, pi) => `!   Ethernet1/${2 + pi}  zone=INSIDE  ip=${h.fwIp}/${FW_HANDOFF_PREFIX}${ha ? `  standby=${h.fwStandbyIp}` : ''}  ← ${h.peer.hostname} (${e.layer === 'perimeter' ? 'internal firewall' : 'fabric handoff'}, VLAN ${h.vlan})`).join('\n')
     : `!   Ethernet1/2  zone=INSIDE   ip=<CHANGE-ME-inside-ip>/<CHANGE-ME-inside-prefix>  desc=TRUSTED-LAN`
   const insideNets = isFabric
     ? '10.10.0.0/16 (tenant subnets), 10.255.0.0/16 (fabric loopbacks)'
     : firewallInsideNets(useCase, allDevices).map(n => `${n.cidr} (${n.label})`).join(', ')
   const dmzPort = 2 + Math.max(handoffs.length, 1)
   const failPort = dmzPort + 1
+  const sb = (ip?: string) => ha && ip ? `  standby=${ip}` : ''
+  const outsideLine = e.outside
+    ? `!   Ethernet1/1  zone=OUTSIDE  ip=${e.outside.ip}/${e.outside.prefix}${sb(e.outside.standby)}  desc=TO-PERIMETER-FIREWALL`
+    : `!   Ethernet1/1  zone=OUTSIDE  ip=<CHANGE-ME-outside-ip>/<CHANGE-ME-outside-prefix>  desc=UNTRUSTED-INTERNET`
+  const dmzLine = !e.hasDmz ? '' : e.dmz
+    ? `!   Ethernet1/${dmzPort}  zone=DMZ      ip=${e.dmz.ip}/${e.dmz.prefix}${sb(e.dmz.standby)}  desc=PUBLIC-SERVERS\n`
+    : `!   Ethernet1/${dmzPort}  zone=DMZ      ip=<CHANGE-ME-dmz-ip>/<CHANGE-ME-dmz-prefix>          desc=PUBLIC-SERVERS\n`
+  const hasLb = allDevices.some(d => d.subLayer === 'load-balancer')
+  const acp = e.hasDmz
+    ? `!   10  allow  INSIDE  -> OUTSIDE  apps: HTTP,HTTPS,DNS,NTP,SSH   inspect: IPS+file policy
+!   20  allow  INSIDE  -> DMZ      ports: tcp/443,tcp/22           inspect: IPS
+!   30  allow  OUTSIDE -> DMZ      ports: tcp/443,${hasLb ? `tcp/80  dest: ${LB_ADDR.vip} (load balancer VIP)` : 'tcp/25,udp/53'}    inspect: IPS+file policy${hasLb ? `
+!   35  allow  DMZ     -> INSIDE   source: ${PERIMETER_VLANS.dmz.subnet}  ports: tcp/443 (load balancer to servers)  inspect: IPS` : ''}`
+    : `!   10  allow  INSIDE  -> OUTSIDE  apps: HTTP,HTTPS,DNS,NTP,SSH   inspect: IPS
+!   20  allow  OUTSIDE -> INSIDE   source: ${PERIMETER_VLANS.dmz.subnet}  ports: tcp/443 (DMZ to servers)  inspect: IPS`
+  const nat = e.nat
+    ? `!   auto  dynamic  source INSIDE-NETS -> interface Ethernet1/1 (PAT)
+!   static        ${hasLb ? LB_ADDR.vip : '<CHANGE-ME-dmz-server-ip>'} <-> <CHANGE-ME-public-ip> (tcp/443)`
+    : '!   none: the perimeter firewall translates, so this layer sees real addresses'
   const haLines = ha ? `!
 ! [High Availability]  (FMC > Devices > Add High Availability — AN10)
 !   pair: ${ha.cluster.members[0].hostname} (primary) / ${ha.cluster.members[1].hostname} (secondary) — this unit is ${ha.member === 0 ? 'PRIMARY' : 'SECONDARY'}
@@ -3164,7 +3217,7 @@ function ciscoFtdFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
 
   return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
-! Role   : Internet Perimeter Firewall (NGFW)
+! Role   : ${e.layer === 'internal' ? 'Internal Firewall' : 'Internet Perimeter Firewall'} (NGFW)
 ! OS     : Cisco Secure Firewall Threat Defense (FTD) — FMC-managed
 ! Model  : ${dev.model}
 ! NOTE   : FTD security policy is NOT CLI-configurable. Section 1 is the
@@ -3174,6 +3227,7 @@ function ciscoFtdFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
 ! ═══════════════════════════════════════════════════════════════
 
 ! ── 1. FTD CLI BOOTSTRAP (console / SSH to the FTD box) ──────────────────────
+! Management1/1 carries this address (out-of-band network)
 configure network hostname ${dev.hostname}
 configure network ipv4 manual <CHANGE-ME-mgmt-ip> <CHANGE-ME-mgmt-mask> <CHANGE-ME-oob-gateway>
 configure network dns servers <CHANGE-ME-dns-ip>
@@ -3185,26 +3239,22 @@ configure manager add <CHANGE-ME-fmc-ip> <CHANGE-ME-registration-key>
 ! ── 2. FMC POLICY MANIFEST (implement in Firepower Management Center) ────────
 !
 ! [Interfaces]  (FMC > Devices > Interface)
-!   Ethernet1/1  zone=OUTSIDE  ip=<CHANGE-ME-outside-ip>/<CHANGE-ME-outside-prefix>  desc=UNTRUSTED-INTERNET
+${outsideLine}
 ${handoffLines}
-!   Ethernet1/${dmzPort}  zone=DMZ      ip=<CHANGE-ME-dmz-ip>/<CHANGE-ME-dmz-prefix>          desc=PUBLIC-SERVERS
-${haLines}
+${dmzLine}${haLines}
 !
 ! [Routing]     (FMC > Devices > Routing)
-!   static 0.0.0.0/0 via <CHANGE-ME-upstream-gateway> (interface Ethernet1/1)
+!   static 0.0.0.0/0 via ${e.gateway ?? '<CHANGE-ME-upstream-gateway>'} (interface Ethernet1/1)
 ${routingLines}
 !
 ! [Access Control Policy: ACP-${dev.hostname}]  default action: BLOCK ALL
-!   10  allow  INSIDE  -> OUTSIDE  apps: HTTP,HTTPS,DNS,NTP,SSH   inspect: IPS+file policy
-!   20  allow  INSIDE  -> DMZ      ports: tcp/443,tcp/22           inspect: IPS
-!   30  allow  OUTSIDE -> DMZ      ports: tcp/443,tcp/25,udp/53    inspect: IPS+file policy
+${acp}
 !   40  deny   any     -> any      log at end of ACP (implicit)
 !
 ! [Object: INSIDE-NETS]  ${insideNets}
 !
 ! [NAT Policy]  (FMC > Devices > NAT)
-!   auto  dynamic  source INSIDE-NETS -> interface Ethernet1/1 (PAT)
-!   static        <CHANGE-ME-dmz-server-ip> <-> <CHANGE-ME-public-ip> (tcp/443)
+${nat}
 !
 ! [Platform Settings: PS-${dev.hostname}]
 !   ntp server <CHANGE-ME-ntp-primary> prefer
@@ -3393,6 +3443,8 @@ function paloAltoFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
   const handoffs = firewallHandoffs(dev, allDevices, useCase)
   const insideIfs = handoffs.length ? handoffs.map((_, i) => `ethernet1/${2 + i}`) : ['ethernet1/2']
   const dmzIf = `ethernet1/${2 + insideIfs.length}`
+  const e = firewallEdge(dev, allDevices)
+  const hasLb = allDevices.some(d => d.subLayer === 'load-balancer')
   const insideBlock = handoffs.length
     ? handoffs.map((h, i) => `set network interface ethernet ${insideIfs[i]} layer3 ipv4 addr primary ip-address ${h.fwIp}/${FW_HANDOFF_PREFIX}
 set network interface ethernet ${insideIfs[i]} comment "INSIDE: ${h.peer.hostname}"`).join('\n!\n')
@@ -3403,7 +3455,7 @@ set network interface ethernet ethernet1/2 comment "INSIDE-CORP"`
 set network virtual-router default routing-table ip static-route INSIDE-${ni + 1}-${i + 1} nexthop ip-address ${h.peerIp}`)).join('\n')
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}
-# Role   : Internet Perimeter Firewall
+# Role   : ${e.layer === 'internal' ? 'Internal Firewall' : 'Internet Perimeter Firewall'}
 # OS     : Palo Alto PAN-OS
 # Model  : ${dev.model}
 # Generated by NetDesign AI — replace <CHANGE-ME-*> before deploying.
@@ -3412,6 +3464,8 @@ set network virtual-router default routing-table ip static-route INSIDE-${ni + 1
 
 # ── DEVICE SETTINGS ──────────────────────────────────────────────────────────
 set deviceconfig system hostname ${dev.hostname}
+set deviceconfig system type static
+set deviceconfig system ip-address <CHANGE-ME-mgmt-ip> netmask <CHANGE-ME-mgmt-mask> default-gateway <CHANGE-ME-oob-gateway>
 set deviceconfig system domain <CHANGE-ME-domain.example.com>
 set deviceconfig system dns-setting servers primary <CHANGE-ME-dns-ip>
 set deviceconfig system login-banner "Authorized access only. All activity monitored."
@@ -3450,25 +3504,25 @@ set server-profile snmp SNMP-PROFILE version v3 users NETDESIGN-USER authpwd <CH
 set server-profile snmp SNMP-PROFILE version v3 users NETDESIGN-USER privpwd <CHANGE-ME-snmp-priv-pass>
 !
 # ── INTERFACES ───────────────────────────────────────────────────────────────
-set network interface ethernet ethernet1/1 layer3 ipv4 addr primary ip-address <CHANGE-ME-outside-ip>/<CHANGE-ME-prefix>
-set network interface ethernet ethernet1/1 comment "OUTSIDE-INTERNET"
+set network interface ethernet ethernet1/1 layer3 ipv4 addr primary ip-address ${e.outside ? `${e.outside.ip}/${e.outside.prefix}` : '<CHANGE-ME-outside-ip>/<CHANGE-ME-prefix>'}
+set network interface ethernet ethernet1/1 comment "${e.outside ? 'OUTSIDE: perimeter firewall' : 'OUTSIDE-INTERNET'}"
 !
 ${insideBlock}
 !
-set network interface ethernet ${dmzIf} layer3 ipv4 addr primary ip-address <CHANGE-ME-dmz-ip>/<CHANGE-ME-prefix>
+${e.hasDmz ? `set network interface ethernet ${dmzIf} layer3 ipv4 addr primary ip-address ${e.dmz ? `${e.dmz.ip}/${e.dmz.prefix}` : '<CHANGE-ME-dmz-ip>/<CHANGE-ME-prefix>'}
 set network interface ethernet ${dmzIf} comment "DMZ-SERVERS"
 !
-# An interface outside every virtual router forwards nothing.
-set network virtual-router default interface [ ethernet1/1 ${insideIfs.join(' ')} ${dmzIf} ]
+` : ''}# An interface outside every virtual router forwards nothing.
+set network virtual-router default interface [ ethernet1/1 ${insideIfs.join(' ')}${e.hasDmz ? ` ${dmzIf}` : ''} ]
 !
 # ── ZONES ─────────────────────────────────────────────────────────────────────
 set zone OUTSIDE network layer3 ethernet1/1
 set zone OUTSIDE enable-user-identification no
 set zone INSIDE  network layer3 [ ${insideIfs.join(' ')} ]
 set zone INSIDE  enable-user-identification yes
-set zone DMZ     network layer3 ${dmzIf}
+${e.hasDmz ? `set zone DMZ     network layer3 ${dmzIf}
 set zone DMZ     enable-user-identification no
-!
+!` : '!'}
 # ── SECURITY POLICY ───────────────────────────────────────────────────────────
 # Rule 1: Allow INSIDE → OUTSIDE with Threat Prevention + URL filtering
 set rulebase security rules INSIDE-TO-OUTSIDE from INSIDE
@@ -3485,17 +3539,29 @@ set rulebase security rules INSIDE-TO-OUTSIDE profile-setting profiles url-filte
 set rulebase security rules INSIDE-TO-OUTSIDE profile-setting profiles file-blocking basic-file-blocking
 set rulebase security rules INSIDE-TO-OUTSIDE log-end yes
 !
-# Rule 2: Allow OUTSIDE → DMZ (HTTPS/HTTP only)
+${e.hasDmz ? `# Rule 2: Allow OUTSIDE → DMZ (HTTPS/HTTP only)
 set rulebase security rules OUTSIDE-TO-DMZ from OUTSIDE
 set rulebase security rules OUTSIDE-TO-DMZ to DMZ
-set rulebase security rules OUTSIDE-TO-DMZ destination <CHANGE-ME-dmz-server-ip>
-set rulebase security rules OUTSIDE-TO-DMZ application ssl
+set rulebase security rules OUTSIDE-TO-DMZ source any
+set rulebase security rules OUTSIDE-TO-DMZ destination <CHANGE-ME-public-ip>
+set rulebase security rules OUTSIDE-TO-DMZ application [ ssl web-browsing ]
 set rulebase security rules OUTSIDE-TO-DMZ service application-default
 set rulebase security rules OUTSIDE-TO-DMZ action allow
 set rulebase security rules OUTSIDE-TO-DMZ profile-setting profiles vulnerability default
 set rulebase security rules OUTSIDE-TO-DMZ log-end yes
 !
-# Rule 3: Implicit deny all — logged
+` : ''}${hasLb ? `# ${e.hasDmz ? 'Rule 2b: DMZ → INSIDE' : 'Rule 2: OUTSIDE → INSIDE'}, load balancers to the servers only
+set rulebase security rules DMZ-TO-SERVERS from ${e.hasDmz ? 'DMZ' : 'OUTSIDE'}
+set rulebase security rules DMZ-TO-SERVERS to INSIDE
+set rulebase security rules DMZ-TO-SERVERS source ${PERIMETER_VLANS.dmz.subnet}
+set rulebase security rules DMZ-TO-SERVERS destination any
+set rulebase security rules DMZ-TO-SERVERS application ssl
+set rulebase security rules DMZ-TO-SERVERS service application-default
+set rulebase security rules DMZ-TO-SERVERS action allow
+set rulebase security rules DMZ-TO-SERVERS profile-setting profiles vulnerability default
+set rulebase security rules DMZ-TO-SERVERS log-end yes
+!
+` : ''}# Rule 3: Implicit deny all — logged
 set rulebase security rules DENY-ALL from any
 set rulebase security rules DENY-ALL to any
 set rulebase security rules DENY-ALL source any
@@ -3506,11 +3572,18 @@ set rulebase security rules DENY-ALL action deny
 set rulebase security rules DENY-ALL log-end yes
 !
 # ── NAT ───────────────────────────────────────────────────────────────────────
-set rulebase nat rules INSIDE-PAT from INSIDE
+${e.nat ? `set rulebase nat rules INSIDE-PAT from INSIDE
 set rulebase nat rules INSIDE-PAT to OUTSIDE
 set rulebase nat rules INSIDE-PAT source any
 set rulebase nat rules INSIDE-PAT destination any
+set rulebase nat rules INSIDE-PAT service any
 set rulebase nat rules INSIDE-PAT source-translation dynamic-ip-and-port interface-address interface ethernet1/1
+set rulebase nat rules PUBLISH-WEB from OUTSIDE
+set rulebase nat rules PUBLISH-WEB to OUTSIDE
+set rulebase nat rules PUBLISH-WEB source any
+set rulebase nat rules PUBLISH-WEB destination <CHANGE-ME-public-ip>
+set rulebase nat rules PUBLISH-WEB service any
+set rulebase nat rules PUBLISH-WEB destination-translation translated-address ${hasLb ? LB_ADDR.vip : '<CHANGE-ME-dmz-server-ip>'}` : '# None: the perimeter firewall translates, so this layer sees real addresses.'}
 !
 # ── THREAT PREVENTION ─────────────────────────────────────────────────────────
 set profiles virus default action reset-both alert wildfire-action reset-both
@@ -3523,7 +3596,7 @@ set deviceconfig setting wildfire file-size-limit elf 16
 !
 # ── ROUTING ───────────────────────────────────────────────────────────────────
 set network virtual-router default routing-table ip static-route DEFAULT-ROUTE destination 0.0.0.0/0
-set network virtual-router default routing-table ip static-route DEFAULT-ROUTE nexthop ip-address <CHANGE-ME-default-gateway>${insideRoutes ? `
+set network virtual-router default routing-table ip static-route DEFAULT-ROUTE nexthop ip-address ${e.gateway ?? '<CHANGE-ME-default-gateway>'}${insideRoutes ? `
 # Return routes to the inside networks, one per handoff (ECMP).
 ${insideRoutes}${handoffs.length > 1 ? `
 set network virtual-router default ecmp enable yes` : ''}` : ''}
@@ -4301,7 +4374,10 @@ function fortinetFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
   // in an INSIDE zone so the policies name the zone, not a single port.
   const handoffs = firewallHandoffs(dev, allDevices, useCase)
   const insidePorts = handoffs.length ? handoffs.map((_, i) => `port${2 + i}`) : ['port2']
-  const wlanBlock = fortiWirelessBlock(allDevices)
+  const e = firewallEdge(dev, allDevices)
+  const dmzPort = `port${2 + insidePorts.length}`
+  const hasLb = allDevices.some(d => d.subLayer === 'load-balancer')
+  const wlanBlock = e.layer === 'perimeter' ? '' : fortiWirelessBlock(allDevices)
   const insideIfBlock = handoffs.length
     ? handoffs.map((h, i) => `    edit "${insidePorts[i]}"
         set mode static
@@ -4325,7 +4401,7 @@ function fortinetFirewallConfig(dev: BOMDevice, _idx: number, useCase: UseCase |
     next`)).join('\n')
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}
-# Role   : NGFW (FortiGate)
+# Role   : ${e.layer === 'internal' ? 'Internal firewall' : 'Internet perimeter firewall'} (FortiGate NGFW)
 # Model  : ${dev.model}
 # OS     : Fortinet FortiOS 7.x
 # Generated by NetDesign AI — replace <CHANGE-ME-*> before deploying.
@@ -4384,12 +4460,20 @@ config system interface
     next
     edit "port1"
         set mode static
-        set ip <CHANGE-ME-outside-ip>/30
+        set ip ${e.outside ? `${e.outside.ip}/${e.outside.prefix}` : '<CHANGE-ME-outside-ip>/<CHANGE-ME-outside-prefix>'}
         set allowaccess ping
         set type physical
         set role wan
     next
-${insideIfBlock}
+${insideIfBlock}${e.dmz ? `
+    edit "${dmzPort}"
+        set mode static
+        set ip ${e.dmz.ip}/${e.dmz.prefix}
+        set allowaccess ping
+        set type physical
+        set role dmz
+        set description "DMZ"
+    next` : ''}
 end
 
 config system zone
@@ -4400,7 +4484,7 @@ end
 
 config router static
     edit 1
-        set gateway <CHANGE-ME-default-gw>
+        set gateway ${e.gateway ?? '<CHANGE-ME-default-gw>'}
         set device "port1"
     next${insideRoutes ? `\n${insideRoutes}` : ''}
 end
@@ -4451,9 +4535,49 @@ config system snmp user
     next
 end
 ${wlanBlock}
-# ── Firewall Policies ────────────────────────────────────────────────────────
+${hasLb ? `config firewall address
+    edit "DMZ-NET"
+        set subnet 10.96.10.0 255.255.255.0
+    next
+end
+` : ''}${e.dmz ? `config firewall vip
+    edit "PUBLISH-WEB"
+        set extip <CHANGE-ME-public-ip>
+        set mappedip "${hasLb ? LB_ADDR.vip : '<CHANGE-ME-dmz-server-ip>'}"
+        set extintf "port1"
+    next
+end
+` : ''}# ── Firewall Policies ────────────────────────────────────────────────────────
 config firewall policy
-    edit 1
+${e.dmz ? `    edit 10
+        set name "Publish-Web"
+        set srcintf "port1"
+        set dstintf "${dmzPort}"
+        set srcaddr "all"
+        set dstaddr "PUBLISH-WEB"
+        set action accept
+        set schedule "always"
+        set service "HTTP" "HTTPS"
+        set logtraffic all
+        set utm-status enable
+        set ips-sensor "default"
+        set ssl-ssh-profile "certificate-inspection"
+    next
+` : ''}${hasLb ? `    edit 11
+        set name "DMZ-to-Servers"
+        set srcintf "${e.hasDmz ? dmzPort : 'port1'}"
+        set dstintf "INSIDE"
+        set srcaddr "DMZ-NET"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "HTTPS"
+        set logtraffic all
+        set utm-status enable
+        set ips-sensor "default"
+        set ssl-ssh-profile "certificate-inspection"
+    next
+` : ''}    edit 1
         set name "Allow-Outbound"
         set srcintf "INSIDE"
         set dstintf "port1"
@@ -4461,7 +4585,7 @@ config firewall policy
         set dstaddr "all"
         set action accept
         set schedule "always"
-        set service "ALL"
+        set service "ALL"${e.nat ? '\n        set nat enable' : ''}
         set logtraffic all
         set utm-status enable
         set av-profile "default"
@@ -5797,7 +5921,7 @@ buffer dynamic-threshold
  * default VRF — which has no route to the OOB network — and toggled the mgmt
  * interface with `shutdown` followed by an invalid `no interface mgmt shutdown`.
  */
-function arubaMgmtBlock(hostname: string): string {
+export function arubaMgmtBlock(hostname: string): string {
   return `hostname ${hostname}
 !
 user admin group administrators password ciphertext <CHANGE-ME-admin-password>
@@ -6416,7 +6540,7 @@ nv config apply
 // ── Extreme Networks EXOS / Switch Engine ─────────────────────────────────────
 
 /** EXOS management plane, shared by the fabric and campus generators (AN9). */
-function exosMgmtBlock(dev: BOMDevice): string {
+export function exosMgmtBlock(dev: BOMDevice): string {
   return `configure snmp sysName "${dev.hostname}"
 configure snmp sysLocation "<CHANGE-ME-site-location>"
 configure snmp sysContact "<CHANGE-ME-noc-email>"
@@ -7362,11 +7486,11 @@ set system ntp server <CHANGE-ME-ntp-primary> prefer
 set system ntp server <CHANGE-ME-ntp-secondary>
 !
 # ── MANAGEMENT ──────────────────────────────────────────────────────────
-set interfaces fxp0 unit 0 description "OOB-MANAGEMENT"
-set interfaces fxp0 unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
+set interfaces ${junosMgmtIf(dev.model)} unit 0 description "OOB-MANAGEMENT"
+set interfaces ${junosMgmtIf(dev.model)} unit 0 family inet address <CHANGE-ME-mgmt-ip>/24
 # Z5b/J3-4: the OOB default used to sit in inet.0 — a DATA-PLANE default route
 # pointed out the management port, so any unresolved production traffic was
-# sent to the OOB network. The management-instance knob puts fxp0 and its
+# sent to the OOB network. The management-instance knob puts ${junosMgmtIf(dev.model)} and its
 # default route in the dedicated mgmt_junos routing instance instead.
 set system management-instance
 set routing-instances mgmt_junos routing-options static route 0.0.0.0/0 next-hop <CHANGE-ME-oob-gateway>
@@ -7461,10 +7585,12 @@ function juniperSrxConfig(dev: BOMDevice, _idx: number, useCase: UseCase | '' = 
   const inside = handoffs.length
     ? handoffs.map((h, i) => ({ unit: firewallInsideIf(dev, i), desc: `INSIDE: ${h.peer.hostname}`, addr: `${h.fwIp}/${FW_HANDOFF_PREFIX}` }))
     : [{ unit: 'reth1.0', desc: 'INSIDE-LAN', addr: '<CHANGE-ME-trust-ip>/24' }]
+  const e = firewallEdge(dev, allDevices)
+  const hasLb = allDevices.some(d => d.subLayer === 'load-balancer')
   const reths = [
-    { unit: 'reth0.0', desc: 'UNTRUST-INTERNET', addr: '<CHANGE-ME-untrust-ip>/30', zone: 'UNTRUST' },
+    { unit: 'reth0.0', desc: e.outside ? 'UNTRUST: perimeter firewall' : 'UNTRUST-INTERNET', addr: e.outside ? `${e.outside.ip}/${e.outside.prefix}` : '<CHANGE-ME-outside-ip>/<CHANGE-ME-outside-prefix>', zone: 'UNTRUST' },
     ...inside.map(x => ({ ...x, zone: 'TRUST' })),
-    { unit: `reth${inside.length + 1}.0`, desc: 'DMZ-SERVERS', addr: '<CHANGE-ME-dmz-ip>/24', zone: 'DMZ' },
+    ...(e.hasDmz ? [{ unit: `reth${inside.length + 1}.0`, desc: 'DMZ-SERVERS', addr: e.dmz ? `${e.dmz.ip}/${e.dmz.prefix}` : '<CHANGE-ME-dmz-ip>/24', zone: 'DMZ' }] : []),
   ]
   const tooMany = prof && reths.length > prof.maxData
   const ifOf = (u: string) => u.replace(/\.0$/, '')
@@ -7509,7 +7635,7 @@ set system host-name ${dev.hostname}
 set interfaces fxp0 unit 0 family inet address <CHANGE-ME-mgmt-ip>/24`
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}${clustered ? ` (chassis cluster with ${members.find(m => m.id !== dev.id)?.hostname})` : ''}
-# Role   : Firewall (NGFW)
+# Role   : ${e.layer === 'internal' ? 'Internal Firewall' : 'Internet Perimeter Firewall'} (NGFW)
 # OS     : Juniper Junos (SRX)
 # Model  : ${dev.model}
 # Generated by NetDesign AI — replace <CHANGE-ME-*> before deploying.
@@ -7533,32 +7659,42 @@ ${tooMany ? `# WARNING: ${reths.length} data interfaces needed but ${dev.model} 
 # ── SECURITY ZONES ───────────────────────────────────────────────────────
 set security zones security-zone TRUST host-inbound-traffic system-services [ ping ssh ntp ]
 set security zones security-zone UNTRUST host-inbound-traffic system-services [ ping ike ]
-set security zones security-zone DMZ host-inbound-traffic system-services [ ping ]
-${zoneLines}
+${e.hasDmz ? 'set security zones security-zone DMZ host-inbound-traffic system-services [ ping ]\n' : ''}${zoneLines}
 !
 # ── ROUTING ──────────────────────────────────────────────────────────────
-set routing-options static route 0.0.0.0/0 next-hop <CHANGE-ME-untrust-gw>
+set routing-options static route 0.0.0.0/0 next-hop ${e.gateway ?? '<CHANGE-ME-untrust-gw>'}
 ${routes}
 !
 # ── SECURITY POLICIES ───────────────────────────────────────────────────
 set security policies from-zone TRUST to-zone UNTRUST policy ALLOW-OUTBOUND match source-address any destination-address any application any
 set security policies from-zone TRUST to-zone UNTRUST policy ALLOW-OUTBOUND then permit
-set security policies from-zone UNTRUST to-zone TRUST policy DENY-INBOUND match source-address any destination-address any application any
+${hasLb ? `set security address-book global address DMZ-NET ${PERIMETER_VLANS.dmz.subnet}
+set security policies from-zone ${e.hasDmz ? 'DMZ' : 'UNTRUST'} to-zone TRUST policy DMZ-TO-SERVERS match source-address DMZ-NET destination-address any application junos-https
+set security policies from-zone ${e.hasDmz ? 'DMZ' : 'UNTRUST'} to-zone TRUST policy DMZ-TO-SERVERS then permit
+` : ''}set security policies from-zone UNTRUST to-zone TRUST policy DENY-INBOUND match source-address any destination-address any application any
 set security policies from-zone UNTRUST to-zone TRUST policy DENY-INBOUND then deny
-set security policies from-zone TRUST to-zone DMZ policy ALLOW-DMZ match source-address any destination-address any application [ junos-http junos-https ]
+${e.hasDmz ? `set security policies from-zone TRUST to-zone DMZ policy ALLOW-DMZ match source-address any destination-address any application [ junos-http junos-https ]
 set security policies from-zone TRUST to-zone DMZ policy ALLOW-DMZ then permit
-!
+` : ''}${e.dmz ? `set security address-book global address PUBLISHED-WEB ${hasLb ? `${LB_ADDR.vip}/32` : '<CHANGE-ME-dmz-server-ip>/32'}
+set security policies from-zone UNTRUST to-zone DMZ policy PUBLISH-WEB match source-address any destination-address PUBLISHED-WEB application [ junos-http junos-https ]
+set security policies from-zone UNTRUST to-zone DMZ policy PUBLISH-WEB then permit
+` : ''}!
 # ── IPS ──────────────────────────────────────────────────────────────────
 set security idp idp-policy RECOMMENDED rulebase-ips rule 1 match from-zone any to-zone any source-address any destination-address any application default
 set security idp idp-policy RECOMMENDED rulebase-ips rule 1 then action recommended
 set security idp active-policy RECOMMENDED
 !
 # ── NAT ──────────────────────────────────────────────────────────────────
-set security nat source rule-set TRUST-TO-UNTRUST from zone TRUST
+${e.nat ? `set security nat source rule-set TRUST-TO-UNTRUST from zone TRUST
 set security nat source rule-set TRUST-TO-UNTRUST to zone UNTRUST
 set security nat source rule-set TRUST-TO-UNTRUST rule SNAT match source-address 0.0.0.0/0
 set security nat source rule-set TRUST-TO-UNTRUST rule SNAT then source-nat interface
-`.replace(/^!$/gm, '#')
+${e.dmz ? `set security nat destination pool PUBLISHED-WEB address ${hasLb ? `${LB_ADDR.vip}/32` : '<CHANGE-ME-dmz-server-ip>/32'}
+set security nat proxy-arp interface reth0.0 address <CHANGE-ME-public-ip>/32
+set security nat destination rule-set FROM-INTERNET from zone UNTRUST
+set security nat destination rule-set FROM-INTERNET rule WEB match destination-address <CHANGE-ME-public-ip>/32
+set security nat destination rule-set FROM-INTERNET rule WEB then destination-nat pool PUBLISHED-WEB
+` : ''}` : '# None: the perimeter firewall translates, so this layer sees real addresses.\n'}`.replace(/^!$/gm, '#')
 }
 
 // ── Juniper MX WAN Edge Config ───────────────────────────────────────────────
@@ -7818,7 +7954,7 @@ interface Loopback0
 
 // ── Cisco Catalyst SD-WAN cEdge / vEdge Config (G-A12) ───────────────────────
 
-function isSdWanEdge(dev: BOMDevice): boolean {
+export function isSdWanEdge(dev: BOMDevice): boolean {
   return dev.subLayer === 'wan-edge' && (dev.features || []).includes('SD-WAN')
     && !(dev.features || []).includes('IOS-XR')
 }
@@ -9277,8 +9413,10 @@ export function needsLosslessFabric(useCase: UseCase | '', appTypes: readonly Ap
 
 export function generateConfig(dev: BOMDevice, idx: number, useCase: UseCase | '' = '', appTypes: AppType[] = [], allDevices: BOMDevice[] = [], protoFeatures: string[] = []): string {
   if (NON_NETWORK_LAYERS.has(dev.subLayer)) return ''
+  const service = perimeterConfig(dev, allDevices, useCase)
+  if (service !== undefined) return service
   const v = dev.vendor
-  const l = dev.subLayer
+  const l = dev.subLayer === 'perimeter-fw' ? 'firewall' : dev.subLayer
   // Lossless RoCEv2 QoS follows the inputs, never the vendor (AQ6). PFC on a
   // fabric with no RDMA traffic risks pause storms and head-of-line blocking,
   // so a general-purpose DC gets it only when the design asks for it.

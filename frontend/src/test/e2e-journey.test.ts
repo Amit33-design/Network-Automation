@@ -255,7 +255,8 @@ function assertUniversalInvariants(j: Journey, p: ReturnType<typeof runPipeline>
     const cfg = p.configs[d.id]
     if (!cfg || !d.portIf) continue
     const prefixes = [d.portIf, d.uplinkIf].filter(Boolean) as string[]
-    const named = [...cfg.matchAll(/^interface (?:range )?((?:Gigabit|TenGigabit|TwentyFiveGigE|FortyGigabit|HundredGigE)\S*?)\d+(?:-\d+)?$/gm)].map(m => m[1])
+    // GigabitEthernet0/0 in Mgmt-vrf is the dedicated management port every Catalyst has.
+    const named = [...cfg.replace(/^interface GigabitEthernet0\/0\n(?=.*\n vrf forwarding Mgmt-vrf$)/gm, '').matchAll(/^interface (?:range )?((?:Gigabit|TenGigabit|TwentyFiveGigE|FortyGigabit|HundredGigE)\S*?)\d+(?:-\d+)?$/gm)].map(m => m[1])
     for (const n of new Set(named)) {
       expect(prefixes, `${ctx}: ${d.model} names ${n}x but has only ${prefixes.join(' / ')}`).toContain(n)
     }

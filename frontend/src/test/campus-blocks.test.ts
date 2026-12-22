@@ -40,7 +40,7 @@ describe.each(VENDORS)('%s multi-pair campus', vendor => {
 
   it('gives each pair its own management subnet and gateway', () => {
     expect(new Set(blocks.map(b => b.mgmt.subnet)).size).toBe(blocks.length)
-    const ips = devices.filter(d => d.subLayer !== 'firewall').map(d => campusMgmtIp(d, devices))
+    const ips = devices.filter(d => ['core', 'distribution', 'access'].includes(d.subLayer)).map(d => campusMgmtIp(d, devices))
     expect(new Set(ips).size).toBe(ips.length)
     for (const b of blocks) for (const d of [...b.dists, ...b.access]) {
       const cfg = stripComments(configs[d.id])

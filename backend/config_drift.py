@@ -190,6 +190,10 @@ UNSUPPORTED_NOTE: dict[str, str] = {
         "FortiOS needs the enclosing `config` path to emit `unset`, which a diff line does "
         "not carry. Review each line inside its `config … end` block."
     ),
+    "tmos": (
+        "tmsh undoes an object by deleting it and a property by restoring its old value, "
+        "which a diff line does not carry. Restore the saved UCS instead."
+    ),
 }
 
 
@@ -222,6 +226,8 @@ def remediation_family(token: str) -> str:
         return "fortios"
     if re.search(r"pan-?os|palo", t):
         return "panos"
+    if re.search(r"\bf5\b|tmos|big-?ip", t):
+        return "tmos"
     # ios-xe, iosxr, nxos, eos, dellos10, arubaoscx and anything unknown.
     return "ios"
 

@@ -49,6 +49,8 @@ describe('HLD is drawn from the design, not a reference architecture (AQ1)', () 
     const cfgOf = (host: string) => stripComments(configs[byHost.get(host)?.id ?? ''] ?? '')
     const nodeHost = new Map(topo.nodes.map(n => [n.id, n.label]))
     for (const n of topo.nodes) {
+      // The ISP, servers and clients are context: labelled external, no address.
+      if (n.role === 'external') { expect(n.loopback).toBe('—'); continue }
       expect(byHost.has(n.label), `${n.label} is not in the BOM`).toBe(true)
       for (const ip of ipsIn(n.loopback)) expect(cfgOf(n.label), `${n.label} loopback ${ip}`).toContain(ip)
     }
@@ -63,14 +65,14 @@ describe('HLD is drawn from the design, not a reference architecture (AQ1)', () 
     const layers = new Set(devices.map(d => d.subLayer))
     for (const t of topo.tiers ?? []) {
       const sub = t.id.replace(/^t-/, '')
-      expect(layers.has(sub), `tier ${t.label} has no ${sub} in the BOM`).toBe(true)
+      expect(layers.has(sub) || sub.startsWith('ext-'), `tier ${t.label} has no ${sub} in the BOM`).toBe(true)
     }
   })
 
   it.each([['Cisco', 'dc'], ['Arista', 'campus'], ['NVIDIA', 'gpu']] as const)('%s %s: link speeds are the BOM cabling speeds', (vendor, uc) => {
     const { topo, devices } = design(vendor, uc)
     const cab = buildCabling(devices, {} as never)
-    const sub = new Map(topo.nodes.map(n => [n.id, devices.find(d => d.hostname === n.label)!.subLayer]))
+    const sub = new Map(topo.nodes.map(n => [n.id, devices.find(d => d.hostname === n.label)?.subLayer ?? 'external']))
     for (const l of topo.links) {
       if (!l.speed) continue
       const a = sub.get(l.from)!, b = sub.get(l.to)!
@@ -94,19 +96,20 @@ describe('HLD is drawn from the design, not a reference architecture (AQ1)', () 
 
   it('firewalls connect to the border leaves, never to a spine (Z3)', () => {
     const { topo, devices } = design('Cisco', 'dc')
-    const dev = new Map(topo.nodes.map(n => [n.id, devices.find(d => d.hostname === n.label)!]))
+    const dev = new Map(topo.nodes.map(n => [n.id, devices.find(d => d.hostname === n.label) ?? ({ subLayer: 'external', hostname: '' })]))
     const border = new Set(borderLeaves(devices).map(d => d.hostname))
     const fwLinks = topo.links.filter(l => dev.get(l.from)!.subLayer === 'firewall' || dev.get(l.to)!.subLayer === 'firewall')
     const toSwitch = fwLinks.filter(l => !l.isHaSync)
     expect(toSwitch.length).toBeGreaterThan(0)
     for (const l of toSwitch) {
       const other = dev.get(l.from)!.subLayer === 'firewall' ? dev.get(l.to)! : dev.get(l.from)!
+      if (other.subLayer === 'dmz-switch') continue
       expect(other.subLayer).toBe('leaf')
       expect(border.has(other.hostname), `${other.hostname} is not a border leaf`).toBe(true)
     }
   })
 
-  it('every packet flow runs through nodes the design has; north–south starts at a firewall', () => {
+  it('every packet flow runs through nodes the design has; north–south starts at the perimeter', () => {
     for (const [vendor, uc] of MATRIX) {
       const { topo, devices } = design(vendor, uc)
       const ids = new Set(topo.nodes.map(n => n.id))
@@ -114,7 +117,7 @@ describe('HLD is drawn from the design, not a reference architecture (AQ1)', () 
       const ns = topo.flows.find(f => f.id === 'ns')
       if (ns) {
         const first = topo.nodes.find(n => n.id === ns.nodeSeq[0])!
-        expect(devices.find(d => d.hostname === first.label)!.subLayer).toBe('firewall')
+        expect(devices.find(d => d.hostname === first.label)!.subLayer).toBe(devices.some(d => d.subLayer === 'perimeter-fw') ? 'internet-edge' : 'firewall')
       }
     }
   })

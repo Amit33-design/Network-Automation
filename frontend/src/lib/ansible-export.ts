@@ -29,6 +29,7 @@ const NETWORK_OS: Record<ZTPPlatform, string> = {
   arubaoscx: 'arubanetworks.aoscx.aoscx',
   exos: 'community.network.exos',
   panos: 'paloaltonetworks.panos.panos',
+  f5: 'f5networks.f5_modules.bigip',
 }
 
 /** The config-push module for each platform. */
@@ -45,6 +46,7 @@ const CONFIG_MODULE: Record<ZTPPlatform, string> = {
   arubaoscx: 'arubanetworks.aoscx.aoscx_config',
   exos: 'ansible.netcommon.cli_config',
   panos: 'paloaltonetworks.panos.panos_config_element',
+  f5: 'f5networks.f5_modules.bigip_command',
 }
 
 /**

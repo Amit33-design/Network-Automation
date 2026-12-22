@@ -24,6 +24,8 @@ export type BudgetTier = '' | 'smb' | 'mid' | 'enterprise' | 'hyperscale'
 export type FirewallModel = '' | 'perimeter' | 'distributed' | 'microseg' | 'none'
 /** Campus hierarchy (AQ14): '' lets the design size decide. */
 export type CampusTopology = '' | 'three-tier' | 'collapsed'
+/** One firewall pair, or a perimeter and an internal pair with a DMZ between them. */
+export type PerimeterDesign = '' | 'single' | 'dmz'
 /** Campus wireless LAN (AQ15): '' includes it. */
 export type CampusWireless = '' | 'none'
 export type DcTopology = 'hub-spoke' | 'full-mesh' | 'partial-mesh' | ''
@@ -215,6 +217,8 @@ export interface AppState {
   protoFeatures: string[]
   firewallModel: FirewallModel
   campusTopology: CampusTopology
+  /** How the internet edge is built (AQ16); '' = decided from the design size. */
+  perimeterDesign: PerimeterDesign
   campusWireless: CampusWireless
   redundancyModel: RedundancyModel
   numSites: number

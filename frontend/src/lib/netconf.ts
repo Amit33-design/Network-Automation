@@ -52,6 +52,7 @@ export const NON_NETCONF_PLATFORMS: Record<string, { label: string; instead: str
   cumulus:   { label: 'NVIDIA Cumulus',  instead: 'NVUE REST API (and the `nv set` CLI this tool generates)' },
   fortios:   { label: 'FortiOS',         instead: 'FortiOS REST API' },
   panos:     { label: 'PAN-OS',          instead: 'PAN-OS XML API over HTTPS (not NETCONF, despite also being XML)' },
+  f5:        { label: 'F5 BIG-IP',       instead: 'iControl REST API' },
   exos:      { label: 'Extreme EXOS',    instead: 'EXOS REST / JSON-RPC' },
   arubaoscx: { label: 'Aruba AOS-CX',    instead: 'AOS-CX REST API' },
 }

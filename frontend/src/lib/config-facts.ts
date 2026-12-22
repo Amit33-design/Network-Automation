@@ -136,6 +136,13 @@ const CENTRAL_AAA = /\b(?:tacacs\+?|tacplus|radius)\b/i
  * inspection profile) as if they were SSH / syslog.
  */
 export const RULES: Record<FactPlatform, Record<MgmtFactName, Rule>> = {
+  f5: {
+    hostname: /^\s*modify sys global-settings hostname\s+\S/m,
+    sshV2: { unsupported: 'TMOS serves SSH v2 only and has no command that states it.' },
+    ntp: /^\s*modify sys ntp servers\b/m,
+    syslog: /^\s*modify sys syslog remote-servers\b/m,
+    aaa: CENTRAL_AAA,
+  },
   nxos: {
     hostname: /^\s*hostname\s+\S/m,
     sshV2: /^\s*ssh version 2\b/m,
@@ -284,6 +291,11 @@ const IOS_JUMBO = /^\s*mtu\s+9\d{3}\b/m
 const WATCHDOG_UNVERIFIED = { unsupported: 'No PFC-watchdog statement is generated for this platform and its syntax is not verified here — confirm pause-storm protection before deploying a GPU fabric.' }
 
 export const ROUTING_RULES: Record<FactPlatform, Record<RoutingFactName, Rule>> = {
+  f5: {
+    bgp: NOT_A_ROUTER, isis: NOT_A_ROUTER, ospf: NOT_A_ROUTER, loopback: NOT_A_ROUTER,
+    vxlan: NOT_A_ROUTER, evpn: NOT_A_ROUTER, bfd: NOT_A_ROUTER, jumboMtu: NOT_A_ROUTER,
+    pfc: NEVER, ecnLossless: NEVER, pfcWatchdog: NEVER,
+  },
   nxos: {
     bgp: IOS_BGP, isis: IOS_ISIS, ospf: IOS_OSPF,
     loopback: /^\s*interface loopback\d/mi,
@@ -463,6 +475,7 @@ function ruleFor(platform: FactPlatform, name: FactName): Rule {
 export function factPlatform(dev: Pick<BOMDevice, 'vendor' | 'model'> & Partial<BOMDevice>): FactPlatform {
   if (dev.subLayer === 'oran-ru') return 'oran-ru'
   if (dev.subLayer && ORAN_NF_SUBLAYERS.has(dev.subLayer)) return 'oran-nf'
+  if (dev.subLayer === 'load-balancer') return 'f5'
   if (isFtdModel(dev.model ?? '')) return 'ftd'
   if (isViptelaOs(dev as BOMDevice)) return 'viptela'
   return ztpPlatform(dev as BOMDevice)

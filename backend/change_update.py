@@ -44,6 +44,7 @@ def cli_family(vendor: str) -> str:
         "Palo Alto": "panos",
         "Extreme Networks": "exos",
         "NVIDIA": "nvue",
+        "F5": "tmos",
         "Cisco": "ios",
         "Arista": "ios",
         "Dell EMC": "ios",
@@ -55,6 +56,7 @@ FAMILY_LABEL = {
     "ios": "Cisco/Arista/Dell/Aruba IOS-style", "junos": "Juniper Junos",
     "nokia": "Nokia SR Linux", "fortios": "Fortinet FortiOS", "panos": "Palo Alto PAN-OS",
     "exos": "Extreme EXOS", "nvue": "NVIDIA Cumulus NVUE",
+    "tmos": "F5 BIG-IP tmsh",
 }
 
 FABRIC_ROLES = ("spine", "leaf", "core", "super-spine", "border")

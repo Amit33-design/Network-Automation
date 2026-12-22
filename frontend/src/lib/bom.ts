@@ -1,6 +1,7 @@
-import type { AppState, BOMDevice, BudgetTier, CampusTopology, CampusWireless, Scale, UseCase } from '@/types'
+import type { AppState, BOMDevice, BudgetTier, CampusTopology, CampusWireless, PerimeterDesign, Scale, UseCase } from '@/types'
 import { PRODUCTS } from './products'
 import { peerLinkPorts, wlcLinks, wirelessControl, handoffPeers, leafHostPortMax, campusBlocks, campusDownlinkMax } from './configgen'
+import { oobSwitchCount, perimeterPortMap } from './perimeter'
 
 // ── Scale definitions ────────────────────────────────────────────────────────
 
@@ -287,6 +288,11 @@ const ROLE_CODE: Record<string, string> = {
   'oran-core':        'OC5G',
   'oran-timing':      'OPTM',
   'gpu-compute':      'GPU',
+  'internet-edge':    'INET',
+  'perimeter-fw':     'PFW',
+  'dmz-switch':       'DMZ',
+  'load-balancer':    'LB',
+  'oob-switch':       'OOB',
 }
 
 export const GPUS_PER_SERVER = 8
@@ -357,6 +363,7 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   trafficPattern?: string
   firewallModel?: string
   campusTopology?: CampusTopology
+  perimeterDesign?: PerimeterDesign
   campusWireless?: CampusWireless
   overlayProtocols?: string[]
   numSites?: number
@@ -366,9 +373,7 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   const scale = (state.scale || 'small') as Scale
   const budgetTier = state.budgetTier || ''
 
-  const prefs = (state.vendorPrefs?.length || budgetTier)
-    ? resolvePrefs(useCase, state.vendorPrefs ?? [], budgetTier)
-    : (PREFERRED_PRODUCTS[useCase] ?? PREFERRED_PRODUCTS.dc)
+  const prefs = resolvePrefs(useCase, state.vendorPrefs ?? [], budgetTier)
 
   // Firewall needed when: medium/large scale OR intent explicitly includes N-S traffic
   const nsTraffic = state.trafficPattern === 'ns' || state.trafficPattern === 'both'
@@ -376,6 +381,8 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   // These designs always have a perimeter, as in the original design engine: the
   // wizard exposes no scale control, so their default had no firewall (AQ14).
   const needFirewall = fwAllowed && (scale !== 'small' || nsTraffic || ['campus', 'dc', 'multisite'].includes(useCase))
+
+  const perimeter = perimeterTiers({ design: state.perimeterDesign, useCase, budgetTier, scale, endpoints: state.totalEndpoints ?? 0, firewall: Boolean(needFirewall) })
 
   const withWireless = useCase === 'campus' && state.campusWireless !== 'none' && !!prefs.ap
   const wirelessAps = (endpoints: number) => withWireless ? Math.max(2, Math.ceil(endpoints / ENDPOINTS_PER_AP)) : 0
@@ -536,6 +543,13 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
     scaleDef = { ...scaleDef, ...(prefs.wlc ? { wlc: 2 } : {}), ap: aps }
   }
 
+  if (Object.keys(perimeter).length) {
+    // Two firewall layers: one internal pair, so the perimeter pair has one
+    // stateful next hop and return traffic cannot land on another cluster.
+    scaleDef = { ...scaleDef, ...(perimeter['perimeter-fw'] ? { firewall: 2 } : {}), ...perimeter }
+    Object.assign(prefs, perimeterProducts(prefs, state.vendorPrefs ?? []))
+  }
+
   const devices: BOMDevice[] = []
   let globalIdx = 0
 
@@ -665,7 +679,69 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
     }
   }
 
+  // Out-of-band management: one port per device that has a management port.
+  if (OOB_USE_CASES.has(useCase) && budgetTier !== 'smb') {
+    const product = PRODUCTS.find(p => p.id === serviceSku('oob-switch', state.vendorPrefs ?? []))!
+    // Non-Cisco switches manage themselves through their own port, so the
+    // count is taken with the switches included.
+    for (let have = 0, need = oobSwitchCount(devices); have < need; need = oobSwitchCount(devices)) {
+      devices.push(deviceOf(product, 'oob-switch', ++globalIdx))
+      have++
+    }
+  }
+
   return generateHostnames(devices, state.siteCode)
+}
+
+const OOB_USE_CASES = new Set<UseCase>(['dc', 'gpu', 'campus', 'multisite'])
+const PERIMETER_USE_CASES = new Set<UseCase>(['dc', 'campus', 'multisite'])
+
+/**
+ * Which perimeter tiers a design has (AQ16). Every firewalled data centre and
+ * campus gets an internet edge. A data centre also gets the DMZ between two
+ * firewall layers, as the original design engine drew it, unless it is small.
+ * On the SMB budget the firewalls take the ISP circuits directly.
+ */
+export function perimeterTiers(d: { design?: PerimeterDesign; useCase: UseCase; budgetTier: BudgetTier; scale: Scale; endpoints: number; firewall: boolean }): RoleCounts {
+  if (!PERIMETER_USE_CASES.has(d.useCase) || !d.firewall) return {}
+  if (d.budgetTier === 'smb' && d.design !== 'dmz') return {}
+  const large = d.endpoints > 0 ? d.endpoints >= COLLAPSED_CORE_MAX_ENDPOINTS : d.scale !== 'small'
+  const dmz = d.design === 'dmz' || (!d.design && d.useCase !== 'campus' && large)
+  return {
+    'internet-edge': 2, 'dmz-switch': 2,
+    ...(dmz ? { 'perimeter-fw': 2, 'load-balancer': 2 } : {}),
+  }
+}
+
+/** Perimeter SKU by vendor preference; vendors without one get Catalyst. */
+const SERVICE_SKUS: Record<string, Record<string, string>> = {
+  'internet-edge': { Juniper: 'juniper-mx204' },
+  'dmz-switch':    { Arista: 'arista-7050sx3', Juniper: 'juniper-ex4650', 'HPE Aruba': 'aruba-cx8325-48y', 'Extreme Networks': 'extreme-5720' },
+  'oob-switch':    { Arista: 'arista-7010t', Juniper: 'juniper-ex4400', 'HPE Aruba': 'aruba-cx6300', 'Extreme Networks': 'extreme-5420' },
+}
+const SERVICE_DEFAULT: Record<string, string> = { 'internet-edge': 'c8300-inet', 'dmz-switch': 'cat9300x-24y', 'oob-switch': 'cat9200l-oob' }
+
+function serviceSku(role: string, vendorPrefs: string[]): string {
+  // The last preference wins, as in resolvePrefs.
+  const v = [...vendorPrefs].reverse().find(x => SERVICE_SKUS[role][x])
+  return v ? SERVICE_SKUS[role][v] : SERVICE_DEFAULT[role]
+}
+
+function perimeterProducts(prefs: Record<string, string>, vendorPrefs: string[]): Record<string, string> {
+  return {
+    'internet-edge': serviceSku('internet-edge', vendorPrefs), 'dmz-switch': serviceSku('dmz-switch', vendorPrefs),
+    'perimeter-fw': prefs.firewall, 'load-balancer': 'f5-r5600',
+  }
+}
+
+function deviceOf(product: (typeof PRODUCTS)[number], role: string, n: number): BOMDevice {
+  return {
+    id: `${product.id}-${n}`, hostname: '', role, subLayer: role, model: product.model, vendor: product.vendor,
+    count: 1, unitPrice: product.priceUSD, totalPrice: product.priceUSD,
+    speed: product.speed, ports: product.ports, uplinks: product.uplinks, uplinkStart: product.uplinkStart,
+    uplinkSpeed: product.uplinkSpeed, portIf: product.portIf, uplinkIf: product.uplinkIf,
+    rackUnits: product.rackUnits, rackUnitsNote: product.rackUnitsNote, features: product.features,
+  }
 }
 
 // ── BOM summary ───────────────────────────────────────────────────────────────
@@ -692,6 +768,7 @@ export function buildBOM(state: Pick<AppState, 'useCase' | 'scale' | 'siteCode'>
   trafficPattern?: string
   firewallModel?: string
   campusTopology?: CampusTopology
+  perimeterDesign?: PerimeterDesign
   campusWireless?: CampusWireless
   overlayProtocols?: string[]
   numSites?: number
@@ -773,6 +850,11 @@ const ROLE_DEFAULT_POWER_W: Record<string, number> = {
   'wan-edge': 300,
   'sdwan-controller': 300,
   firewall: 800,
+  'perimeter-fw': 800,
+  'internet-edge': 300,
+  'dmz-switch': 400,
+  'load-balancer': 450,
+  'oob-switch': 150,
   wlc: 400,
   ap: 25,
   'cloud-gw': 0,
@@ -1184,6 +1266,29 @@ export function buildCabling(
       quantity:     qty,
       pricePerUnit: Math.round(unit),
       totalPrice:   Math.round(unit * qty),
+    })
+  }
+
+  // ── Perimeter and out-of-band (AQ16) ───────────────────────────────────────
+  // Billed from the port plan itself, so the count is what the configs use.
+  const layerOf = new Map(devices.map(d => [d.hostname, d.subLayer]))
+  const service = new Map<string, number>()
+  for (const p of perimeterPortMap(devices)) {
+    const k = `${layerOf.get(p.a.device)}|${layerOf.get(p.b.device)}`
+    service.set(k, (service.get(k) ?? 0) + 1)
+  }
+  for (const [k, qty] of service) {
+    const [from, to] = k.split('|')
+    const oob = from === 'oob-switch'
+    const distM = oob ? (linkDistances.oob ?? 20) : (linkDistances.perimeter ?? 3)
+    const speed = oob ? '1G' : from === to ? linkSpeed(byLayer[from][0], byLayer[from][0]) : '10G'
+    const cable = oob ? CAT6A : selectCable(distM, speed)
+    const unit = cable.unitCost + cable.costPerM * distM
+    links.push({
+      id: `cable-${id++}`, medium: cable.medium, fromLayer: from, toLayer: to,
+      fromDevice: `${byLayer[from].length}x ${from}`, toDevice: `${byLayer[to].length}x ${to}`,
+      cableType: cable.type, speed, lengthM: distM, quantity: qty,
+      pricePerUnit: Math.round(unit), totalPrice: Math.round(unit * qty),
     })
   }
 

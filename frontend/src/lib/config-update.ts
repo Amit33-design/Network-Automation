@@ -18,7 +18,7 @@ import type { BOMDevice } from '@/types'
 
 // ── CLI families ───────────────────────────────────────────────────────────
 // Day-2 deltas only need the operator-CLI family, not the full platform key.
-export type CliFamily = 'ios' | 'junos' | 'nokia' | 'fortios' | 'panos' | 'exos' | 'nvue'
+export type CliFamily = 'ios' | 'junos' | 'nokia' | 'fortios' | 'panos' | 'exos' | 'nvue' | 'tmos'
 
 /**
  * The CLI dialect a device speaks.
@@ -42,6 +42,7 @@ export function cliFamily(vendor: string): CliFamily {
     case 'Palo Alto':         return 'panos'
     case 'Extreme Networks':  return 'exos'
     case 'NVIDIA':            return 'nvue'
+    case 'F5':                return 'tmos'
     case 'Cisco':
     case 'Arista':
     case 'Dell EMC':
@@ -54,6 +55,7 @@ export const FAMILY_LABEL: Record<CliFamily, string> = {
   ios: 'Cisco/Arista/Dell/Aruba IOS-style', junos: 'Juniper Junos',
   nokia: 'Nokia SR Linux', fortios: 'Fortinet FortiOS', panos: 'Palo Alto PAN-OS',
   exos: 'Extreme EXOS', nvue: 'NVIDIA Cumulus NVUE',
+  tmos: 'F5 BIG-IP tmsh',
 }
 
 // ── Change operations ──────────────────────────────────────────────────────

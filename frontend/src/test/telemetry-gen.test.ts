@@ -381,7 +381,7 @@ describe('telemetry coverage (AI1)', () => {
   it('reports an all-SNMP fleet as SNMP-only rather than as covered', () => {
     // Extreme EXOS has no gNMI server at all — the operator must be able to
     // see that nothing in this design streams.
-    const devices = buildDeviceList({ useCase: 'campus', scale: 'medium', siteCode: 'T', vendorPrefs: ['Extreme Networks'] })
+    const devices = buildDeviceList({ useCase: 'campus', scale: 'medium', siteCode: 'T', vendorPrefs: ['Extreme Networks'] }).filter(d => d.vendor !== 'Cisco')
     const cov = telemetryCoverage(devices)
     expect(cov.gnmi).toEqual([])
     expect(cov.snmpOnly.length).toBeGreaterThan(0)

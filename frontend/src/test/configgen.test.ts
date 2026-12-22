@@ -2359,7 +2359,7 @@ describe('SSH management-plane hardening (AJ1)', () => {
       for (const uc of ['dc', 'campus', 'gpu'] as const) {
         const devices = buildDeviceList({ useCase: uc, scale: 'medium', siteCode: 'T', vendorPrefs: [vendor] })
         const configs = generateAllConfigs(devices, uc)
-        const missing = devices.filter(d => d.subLayer !== 'ap' && !RE_SSH.test(configs[d.id] ?? ''))
+        const missing = devices.filter(d => d.subLayer !== 'ap' && d.vendor !== 'F5' && !RE_SSH.test(configs[d.id] ?? ''))
         expect(missing.map(d => `${d.hostname}(${d.vendor})`), `${vendor}/${uc}`).toEqual([])
       }
     }

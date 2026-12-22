@@ -3,7 +3,7 @@ import { useAppStore } from '@/store/useAppStore'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { cn } from '@/lib/utils'
-import type { AppType, Compliance, BandwidthPerServer, UnderlayProtocol, TrafficPattern, RedundancyModel, VpnType, DcTopology, CampusTopology, CampusWireless } from '@/types'
+import type { AppType, Compliance, BandwidthPerServer, UnderlayProtocol, TrafficPattern, RedundancyModel, VpnType, DcTopology, CampusTopology, PerimeterDesign, CampusWireless } from '@/types'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -12,6 +12,12 @@ const REDUNDANCY_OPTIONS: Array<{ id: RedundancyModel; label: string; desc: stri
   { id: 'basic', label: 'Basic', desc: 'Single uplinks' },
   { id: 'ha',    label: 'HA',    desc: 'Dual uplinks, MLAG' },
   { id: 'full',  label: 'Full',  desc: 'Dual everything' },
+]
+
+const PERIMETER_DESIGNS: Array<{ id: PerimeterDesign; label: string; desc: string }> = [
+  { id: '',       label: 'Automatic',            desc: 'Two firewall layers with a DMZ for a data centre from 200 endpoints; one layer otherwise' },
+  { id: 'dmz',    label: 'Two layers + DMZ',     desc: 'Perimeter and internal firewalls, DMZ switches and load balancers' },
+  { id: 'single', label: 'One firewall layer',   desc: 'Internet edge routers and one firewall pair' },
 ]
 
 const CAMPUS_TOPOLOGIES: Array<{ id: CampusTopology; label: string; desc: string }> = [
@@ -139,7 +145,7 @@ export function Step2Requirements() {
   const {
     useCase,
     redundancyModel, trafficPattern, totalEndpoints, bandwidthPerServer, oversubscription,
-    campusTopology, campusWireless, setCampusTopology, setCampusWireless,
+    campusTopology, campusWireless, perimeterDesign, setPerimeterDesign, setCampusTopology, setCampusWireless,
     underlayProtocol, overlayProtocols, protoFeatures, compliance, appTypes, numSites,
     vpnType, nacOptions, additionalNotes, vendorPrefs,
     cloudProviders, dcTopology, coloProvider, dcEdgeVendor, bgpAsn, orgCidr, aviatrixOptions,
@@ -228,13 +234,16 @@ export function Step2Requirements() {
           </div>
         </Card>
 
-        {useCase === 'campus' && (
+        {['campus', 'dc', 'multisite'].includes(useCase) && (
           <Card>
-            <h3 className="text-sm font-semibold text-gray-300 mb-3">Campus Design</h3>
+            <h3 className="text-sm font-semibold text-gray-300 mb-3">{useCase === 'campus' ? 'Campus Design' : 'Perimeter Design'}</h3>
             <div className="space-y-4">
               {[
+                { label: 'Internet Perimeter', value: perimeterDesign, set: (v: string) => setPerimeterDesign(v as PerimeterDesign), options: PERIMETER_DESIGNS },
+                ...(useCase !== 'campus' ? [] : [
                 { label: 'Topology', value: campusTopology, set: (v: string) => setCampusTopology(v as CampusTopology), options: CAMPUS_TOPOLOGIES },
                 { label: 'Wireless LAN', value: campusWireless, set: (v: string) => setCampusWireless(v as CampusWireless), options: CAMPUS_WIRELESS },
+                ]),
               ].map(g => (
                 <div key={g.label} role="group" aria-label={g.label}>
                   <div className="text-xs text-gray-400 mb-1.5">{g.label}</div>
