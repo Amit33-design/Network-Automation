@@ -1,3 +1,4 @@
+import { SITE_VLANS, siteLan } from '@/lib/branch'
 import { OOB_VLAN, PERIMETER_VLANS, perimeterView } from '@/lib/perimeter'
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { TENANT_OVERLAY, fabricOverlay, CAMPUS_VLANS, campusBlocks, campusMgmtIp, campusCores, campusCoreLoopback, coreInterconnect, CORE_ICL, WLAN_VLANS, wirelessControl, ADDRESS_PLAN, RoleSlot, roleIp, firewallHandoffs, firewallTransitPlan, FW_HANDOFF_PREFIX } from '@/lib/configgen'
@@ -13,6 +14,8 @@ export interface VLANRow { id: number; name: string; subnet: string; gw: string;
 export interface VNIRow { vni: number; vlan: string; type: string; vrf: string; irb: string; rt: string }
 
 // ── Aggregate prefix plan ────────────────────────────────────────────────────
+
+const SITE_USE_CASES = new Set(['wan', 'multicloud', 'aviatrix'])
 
 export function genIPBlocks(useCase: string, totalEndpoints: number, numSites: number, devices: BOMDevice[]): IPBlock[] {
   const isDC    = useCase === 'dc' || useCase === 'multisite'
@@ -45,7 +48,8 @@ export function genIPBlocks(useCase: string, totalEndpoints: number, numSites: n
     }))
 
   // ── User/tenant segments: a PLAN, not something the generators allocate ──
-  blocks.push(
+  // A WAN or cloud site's user LANs are the SITE LAN / SITE GUEST blocks (AQ17).
+  if (!SITE_USE_CASES.has(useCase)) blocks.push(
     { label: 'CORPORATE DATA', subnet: '10.20.0.0/22', detail: `VLAN 20 · ${totalEndpoints || 0} endpoints`, range: '10.20.0.1 – 10.20.3.254 (1022 hosts)' },
     { label: 'VOICE / UC',     subnet: '10.30.0.0/23', detail: 'VLAN 30 · IP Phones, UC', range: '10.30.0.1 – 10.30.1.254 (510 hosts)' },
     { label: 'SERVER / DMZ',   subnet: '10.50.0.0/22', detail: 'VLAN 50/60 · Physical & VM servers', range: '10.50.0.1 – 10.50.3.254 (1022 hosts)' },
@@ -130,6 +134,19 @@ export function genIPRows(useCase: string, devices: BOMDevice[]): IPRow[] {
     if (i === 0) rows.push({ device: d.hostname, layer: 'Wireless', iface: `Vlan${w.id}`, ip: w.ip, prefix: '/24', purpose: 'Wireless management interface, shared by the HA pair' })
     if (all.length > 1) rows.push({ device: d.hostname, layer: 'Wireless', iface: `Vlan${w.id} (RMI)`, ip: w.rmi[i], prefix: '/24', purpose: `Redundancy management interface · chassis ${i + 1}` })
   })
+  // AQ17: the LAN of every WAN site.
+  for (const d of devices.filter(x => x.subLayer === 'wan-edge')) {
+    const s = siteLan(d, devices)
+    if (!s) continue
+    const where = `site ${s.site + 1}`
+    rows.push({ device: d.hostname, layer: 'WAN edge', iface: s.lan.routerIf, ip: s.lan.ip, prefix: '/24', purpose: `LAN · ${where}` })
+    if (s.guest) rows.push({ device: d.hostname, layer: 'WAN edge', iface: s.guest.routerIf, ip: s.guest.ip, prefix: '/24', purpose: `Guest · ${where}` })
+    if (s.member === 0) {
+      rows.push({ device: d.hostname, layer: 'WAN edge', iface: `${s.lan.routerIf} (gateway)`, ip: s.lan.vip, prefix: '/24', purpose: `Shared LAN gateway · ${where}` })
+      if (s.guest) rows.push({ device: d.hostname, layer: 'WAN edge', iface: `${s.guest.routerIf} (gateway)`, ip: s.guest.vip, prefix: '/24', purpose: `Shared guest gateway · ${where}` })
+    }
+    if (s.sw.vendor === 'Cisco') rows.push({ device: s.sw.hostname, layer: 'Site switch', iface: `Vlan${SITE_VLANS.lan.id}`, ip: s.lan.swIp, prefix: '/24', purpose: `Management · ${where}` })
+  }
   const showAccess = access.slice(0, 8)
   showAccess.forEach(d => {
     rows.push({ device: d.hostname, layer: 'Access', iface: 'Vlan99', ip: campusMgmtIp(d, devices), prefix: '/24', purpose: 'OOB management SVI' })
@@ -197,6 +214,18 @@ function genVLANsBase(useCase: string, devices: BOMDevice[], appTypes: AppType[]
       gw: l3 ? `Anycast gateway (${g.gw})` : 'None generated (EXOS)', dhcp: 'Static',
       purpose: `${i ? 'Storage' : 'Tenant servers'} — L2VNI ${g.l2vni}${l3 ? `, ${TENANT_OVERLAY.vrf}` : ''}`, layer: 'leaf',
     }))
+  }
+  if (SITE_USE_CASES.has(useCase)) {
+    // AQ17: the ids repeat at every site, the subnets do not.
+    return devices.filter(d => d.subLayer === 'wan-edge').flatMap(d => {
+      const s = siteLan(d, devices)
+      if (!s || s.member !== 0) return []
+      const { lan, guest } = SITE_VLANS
+      return [
+        { id: lan.id, name: lan.name, subnet: `${s.lan.net}/24`, gw: `${s.lan.vip} (router pair)`, dhcp: 'Site DHCP', purpose: `Users and switch management · site ${s.site + 1}`, layer: 'access' },
+        ...(s.guest ? [{ id: guest.id, name: guest.name, subnet: `${s.guest.net}/24`, gw: `${s.guest.vip} (router pair)`, dhcp: 'Site DHCP', purpose: `Guest and IoT · site ${s.site + 1}`, layer: 'access' }] : []),
+      ]
+    })
   }
   // AN7: the campus VLANs every campus generator configures. This list used to
   // put MGMT on VLAN 10 — which every generator uses for user data — and

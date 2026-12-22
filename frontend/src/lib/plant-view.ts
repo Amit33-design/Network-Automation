@@ -31,7 +31,7 @@ export function physicalLinkRows(devices: BOMDevice[], cabling: CableLink[], opt
 
 const TIER_TITLE: Record<string, string> = {
   firewall: 'Firewalls', 'wan-edge': 'WAN edge', core: 'Core', spine: 'Spines', leaf: 'Leaves',
-  'internet-edge': 'Internet edge', 'dmz-switch': 'Perimeter / DMZ switches', 'perimeter-fw': 'Perimeter firewalls', 'load-balancer': 'Load balancers', 'oob-switch': 'Out-of-band switches',
+  'internet-edge': 'Internet edge', 'dmz-switch': 'Perimeter / DMZ switches', 'perimeter-fw': 'Perimeter firewalls', 'load-balancer': 'Load balancers', 'oob-switch': 'Out-of-band switches', 'site-switch': 'Site switches',
   distribution: 'Distribution', access: 'Access', wlc: 'Wireless controllers', ap: 'Access points', 'gpu-compute': 'GPU servers',
 }
 /** Devices drawn per tier; the rest share one "+N more" node. */

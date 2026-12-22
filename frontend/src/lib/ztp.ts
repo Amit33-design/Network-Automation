@@ -194,7 +194,7 @@ export function ztpPlatform(dev: BOMDevice): ZTPPlatform {
 const ROLE_LABELS: Record<string, string> = {
   spine: 'Spine', leaf: 'Leaf / ToR', 'super-spine': 'Super-Spine',
   distribution: 'Distribution', access: 'Access', core: 'Core',
-  'wan-edge': 'WAN Edge', firewall: 'Firewall', 'perimeter-fw': 'Perimeter Firewall', 'internet-edge': 'Internet Edge', 'dmz-switch': 'Perimeter / DMZ Switch', 'load-balancer': 'Load Balancer', 'oob-switch': 'OOB Switch', wlc: 'Wireless Controller', ap: 'Access Point', 'sdwan-controller': 'SD-WAN Controller',
+  'wan-edge': 'WAN Edge', firewall: 'Firewall', 'perimeter-fw': 'Perimeter Firewall', 'internet-edge': 'Internet Edge', 'dmz-switch': 'Perimeter / DMZ Switch', 'load-balancer': 'Load Balancer', 'oob-switch': 'OOB Switch', 'site-switch': 'Site Switch', wlc: 'Wireless Controller', ap: 'Access Point', 'sdwan-controller': 'SD-WAN Controller',
 }
 
 /** Normalise the BOM subLayer into a ZTP role + label. */

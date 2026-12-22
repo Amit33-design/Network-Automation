@@ -307,7 +307,7 @@ function buildSummaryText(
 
 export function Step4NetworkDesign() {
   const {
-    useCase, scale, siteCode, numSites, linkDistances, redundancy,
+    useCase, scale, siteCode, numSites, cloudProviders, coloProvider, linkDistances, redundancy,
     underlayProtocol, overlayProtocols, protoFeatures, redundancyModel,
     totalEndpoints, bandwidthPerServer, oversubscription,
     trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, compliance, vendorPrefs, appTypes,
@@ -325,8 +325,8 @@ export function Step4NetworkDesign() {
   const lldRef = useRef<HTMLDivElement>(null)
 
   const { summary, grandTotal, devices: generatedDevices } = useMemo(
-    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier }),
-    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier]
+    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier, cloudProviders }),
+    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier, cloudProviders]
   )
 
   useEffect(() => { setDevices(generatedDevices) }, [generatedDevices, setDevices])
@@ -535,6 +535,8 @@ export function Step4NetworkDesign() {
               siteCode={siteCode}
               appTypes={appTypes}
               protoFeatures={protoFeatures}
+              cloudProviders={cloudProviders}
+              coloProvider={coloProvider}
             />
           </div>
         </Card>

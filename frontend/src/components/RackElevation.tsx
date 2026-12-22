@@ -36,7 +36,7 @@ export interface RackLayoutOpts {
  * pair is different — it is the top-of-rack pair for the servers in that same
  * rack, so it stays together and pairs alternate between domains instead.
  */
-const SPLIT_PAIR_TIERS = new Set(['internet-edge', 'perimeter-fw', 'dmz-switch', 'load-balancer', 'firewall', 'wan-edge', 'core', 'spine', 'distribution', 'wlc', 'sdwan-controller', 'oran-midhaul', 'oran-core', 'oran-timing', 'oran-cu'])
+const SPLIT_PAIR_TIERS = new Set(['internet-edge', 'perimeter-fw', 'dmz-switch', 'load-balancer', 'firewall', 'wan-edge', 'site-switch', 'core', 'spine', 'distribution', 'wlc', 'sdwan-controller', 'oran-midhaul', 'oran-core', 'oran-timing', 'oran-cu'])
 
 /**
  * The layout's redundancy from the two wizard selections (AQ3). Step 2's
@@ -104,7 +104,7 @@ const RACK_TOTAL_H = RACK_U * U_HEIGHT + MARGIN_TOP + MARGIN_BOTTOM
 
 const ROLE_ORDER = [
   'oob-switch', 'internet-edge', 'dmz-switch', 'perimeter-fw', 'load-balancer',
-  'sdwan-controller', 'firewall', 'wan-edge', 'core', 'spine',
+  'sdwan-controller', 'firewall', 'wan-edge', 'site-switch', 'core', 'spine',
   'distribution', 'wlc', 'leaf', 'access', 'gpu-compute', 'cloud-gw', 'cloud-transit',
 ]
 
@@ -122,6 +122,7 @@ const ROLE_COLORS: Record<string, { bg: string; border: string; text: string }> 
   'dmz-switch':       { bg: '#4A2A0A', border: '#FB923C', text: '#FDBA74' },
   'load-balancer':    { bg: '#3B1D60', border: '#C084FC', text: '#E9D5FF' },
   'oob-switch':       { bg: '#292524', border: '#A8A29E', text: '#E7E5E4' },
+  'site-switch':      { bg: '#0F4A2A', border: '#4ADE80', text: '#BBF7D0' },
   wlc:                { bg: '#0A3A4A', border: '#22D3EE', text: '#CFFAFE' },
   'gpu-compute':      { bg: '#4A0E4E', border: '#E879F9', text: '#F5D0FE' },
   'cloud-gw':         { bg: '#0A3A4A', border: '#22D3EE', text: '#CFFAFE' },

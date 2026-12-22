@@ -741,7 +741,7 @@ describe('Endpoint-driven port-math for all use cases', () => {
       const cabling = buildCabling(devices, { 'spine-leaf': 5, 'dist-access': 5, 'core-dist': 5, 'wan-edge': 2000 })
       const wan = cabling.filter(c => c.fromLayer === 'wan-edge' || c.toLayer === 'wan-edge')
       expect(wan.length).toBeGreaterThan(0)
-      expect(wan.reduce((n, c) => n + c.quantity, 0)).toBe(4)
+      expect(wan.reduce((n, c) => n + c.quantity, 0)).toBe(8)
     })
   })
 
@@ -1008,14 +1008,14 @@ describe('BOM physical honesty (group Z2)', () => {
 describe('Every physical tier is cabled (group AA1)', () => {
   const DIST = { 'spine-leaf': 100, 'core-dist': 200, 'dist-access': 50, 'wan-edge': 5000 }
 
-  it('a WAN design bills site-to-site circuits (it billed ZERO before)', () => {
+  it('a WAN design bills the cables behind its routers, and none between them', () => {
     const devices = buildDeviceList({ useCase: 'wan', scale: 'medium', siteCode: 'W', totalEndpoints: 2000, numSites: 8 })
     const edges = devices.filter(d => d.subLayer === 'wan-edge')
     expect(edges.length).toBeGreaterThan(0)
     const cabling = buildCabling(devices, DIST)
-    const wan = cabling.find(c => c.fromLayer === 'wan-edge' && c.toLayer === 'wan-edge')
-    expect(wan, 'WAN design produced no circuits at all').toBeTruthy()
-    expect(wan!.quantity).toBe(edges.length)
+    expect(cabling.find(c => c.fromLayer === 'wan-edge' && c.toLayer === 'wan-edge')).toBeUndefined()
+    // One LAN and one guest cable per SD-WAN router (AQ17).
+    expect(cabling.find(c => c.toLayer === 'site-switch' && c.fromLayer === 'wan-edge')?.quantity).toBe(edges.length * 2)
   })
 
   it('an O-RAN design bills its fronthaul — the defining link of the architecture', () => {
@@ -1064,9 +1064,11 @@ describe('WAN sizing and DCI rate (groups AA3 / AA4)', () => {
     }
   })
 
-  it('AA3: endpoint-driven sizing still wins when it demands more than the site floor', () => {
+  it('AQ17: endpoints never add router pairs, because every pair is a site', () => {
     const few = buildDeviceList({ useCase: 'wan', scale: 'large', siteCode: 'W', totalEndpoints: 200000, numSites: 2 })
-    expect(few.filter(d => d.subLayer === 'wan-edge').length).toBeGreaterThan(4)
+    expect(few.filter(d => d.subLayer === 'wan-edge')).toHaveLength(4)
+    const issues = validateBOM(few, { useCase: 'wan', totalEndpoints: 200000 })
+    expect(issues.some(i => /endpoints per site/.test(i.message))).toBe(true)
   })
 
   it('AA4: the DCI to the fabric uses the WAN edge UPLINK PIM, not its 1G host ports', () => {

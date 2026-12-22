@@ -1,3 +1,4 @@
+import { SITE_VLANS, siteLan } from '@/lib/branch'
 import { dmzSwitchPorts, oobPort, PERIMETER_VLANS } from '@/lib/perimeter'
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, DeviceMetrics, UseCase } from '@/types'
@@ -379,10 +380,47 @@ interface HldRowSpec {
   external?: true
 }
 
-interface ExternalNode { id: string; label: string; detail: string; to: BOMDevice[]; protocol: string; above: boolean }
+interface ExternalNode { id: string; label: string; detail: string; to: BOMDevice[]; protocol: string; above: boolean; up?: { to: BOMDevice[]; protocol: string } }
+
+const SITE_USE_CASES = ['wan', 'multicloud', 'aviatrix']
+
+/** Wizard inputs that name what sits outside the bill of materials. */
+export interface HldContext { cloudProviders?: string[]; coloProvider?: string }
+
+/** What a WAN or cloud design attaches to: providers, clouds and site users (AQ17). */
+function siteExternalNodes(devices: BOMDevice[], useCase: string, shown: (sub: string) => BOMDevice[], cfgs: Record<string, string>, ctx: HldContext): Record<string, ExternalNode[]> {
+  const out: Record<string, ExternalNode[]> = {}
+  const edges = shown('wan-edge')
+  const cfg = edges.map(d => cfgs[d.id] ?? '').join('\n')
+  const sdwan = /tunnel mode sdwan|^\s*tunnel-interface/m.test(cfg)
+  if (useCase === 'wan') {
+    const node = (id: string, label: string, detail: string): ExternalNode => ({ id, label, detail, to: edges, protocol: sdwan ? 'SD-WAN IPsec' : 'eBGP', above: true })
+    out['ext-transport'] = sdwan
+      ? [node('ext-wan0', 'INTERNET', 'Broadband transport'), ...(/MPLS-TRANSPORT/.test(cfg) ? [node('ext-wan1', 'MPLS', 'Private transport')] : [])]
+      : [node('ext-wan0', 'WAN PROVIDER', 'Provider network')]
+  } else {
+    const colo = ctx.coloProvider?.trim()
+    out['ext-transport'] = [{
+      id: 'ext-wan0', label: colo ? colo.toUpperCase() : 'INTERNET', detail: colo ? 'Private circuits' : 'IPsec to the cloud transit',
+      to: edges, protocol: 'IPsec / BGP', above: true, up: { to: shown('cloud-transit'), protocol: colo ? 'Cloud circuit' : 'IPsec' },
+    }]
+    const gws = shown('cloud-gw'), clouds = ctx.cloudProviders ?? []
+    if (gws.length && clouds.length) out['ext-cloud'] = clouds.map((c, i) => ({
+      id: `ext-cloud${i}`, label: c.toUpperCase(), detail: 'Workload VPCs / VNets', to: clouds.length >= gws.length ? [gws[i % gws.length]] : gws.filter((_, g) => g % clouds.length === i), protocol: 'Spoke attachment', above: true,
+    }))
+  }
+  const bySite = new Map<number, BOMDevice[]>()
+  for (const sw of shown('site-switch')) {
+    const s = siteLan(sw, devices)
+    if (s) bySite.set(s.site, [...(bySite.get(s.site) ?? []), sw])
+  }
+  if (bySite.size) out['ext-clients'] = [...bySite].map(([site, to]) => ({ id: `ext-site${site}`, label: `SITE ${site + 1} USERS`, detail: 'PCs, phones, printers', to, protocol: `VLAN ${SITE_VLANS.lan.id}`, above: false }))
+  return out
+}
 
 /** Context the design connects to but does not supply (AQ16). */
-function externalNodes(devices: BOMDevice[], useCase: string, shown: (sub: string) => BOMDevice[], cfgs: Record<string, string>): Record<string, ExternalNode[]> {
+function externalNodes(devices: BOMDevice[], useCase: string, shown: (sub: string) => BOMDevice[], cfgs: Record<string, string>, ctx: HldContext = {}): Record<string, ExternalNode[]> {
+  if (SITE_USE_CASES.includes(useCase)) return siteExternalNodes(devices, useCase, shown, cfgs, ctx)
   if (!['dc', 'campus', 'multisite'].includes(useCase)) return {}
   const out: Record<string, ExternalNode[]> = {}
   const edge = shown('internet-edge'), fw = shown('firewall')
@@ -410,9 +448,11 @@ function externalNodes(devices: BOMDevice[], useCase: string, shown: (sub: strin
 }
 
 const HLD_ROWS: HldRowSpec[] = [
-  { sub: 'cloud-transit',    layer: 'cloud-gw',     label: 'CLOUD TRANSIT',      cap: 4, group: 'cloud' },
+  { sub: 'ext-cloud',        layer: 'internet',     label: 'CLOUDS',             cap: 6, group: 'cloud', external: true },
   { sub: 'cloud-gw',         layer: 'cloud-gw',     label: 'CLOUD GATEWAYS',     cap: 6, group: 'cloud' },
+  { sub: 'cloud-transit',    layer: 'cloud-gw',     label: 'CLOUD TRANSIT',      cap: 4, group: 'cloud' },
   { sub: 'sdwan-controller', layer: 'core',         label: 'SD-WAN CONTROLLERS', cap: 5, group: 'edge' },
+  { sub: 'ext-transport',    layer: 'internet',     label: 'TRANSPORT',          cap: 2, group: 'edge', external: true },
   { sub: 'wan-edge',         layer: 'wan-edge',     label: 'WAN EDGE',           cap: 6, group: 'edge' },
   { sub: 'ext-internet',     layer: 'internet',     label: 'INTERNET',           cap: 2, group: 'edge', external: true },
   { sub: 'internet-edge',    layer: 'wan-edge',     label: 'INTERNET EDGE',      cap: 2, group: 'edge' },
@@ -426,6 +466,7 @@ const HLD_ROWS: HldRowSpec[] = [
   { sub: 'leaf',             layer: 'leaf',         label: 'LEAF',               cap: 6, group: 'fabric' },
   { sub: 'access',           layer: 'access',       label: 'ACCESS',             cap: 6, group: 'fabric' },
   { sub: 'ap',               layer: 'ap',           label: 'ACCESS POINTS',      cap: 6, group: 'fabric' },
+  { sub: 'site-switch',      layer: 'access',       label: 'SITE SWITCHES',      cap: 6, group: 'fabric' },
   { sub: 'gpu-compute',      layer: 'gpu',          label: 'GPU COMPUTE',        cap: 6, group: 'compute' },
   { sub: 'ext-servers',      layer: 'host',         label: 'SERVERS',            cap: 4, group: 'compute', external: true },
   { sub: 'ext-clients',      layer: 'host',         label: 'CLIENTS',            cap: 2, group: 'compute', external: true },
@@ -451,7 +492,7 @@ const GROUP_ZONE: Record<HldRowSpec['group'], { fill: string; stroke: string }> 
 export function buildDesignTopology(
   devices: BOMDevice[], useCase: string, sc: string,
   configs?: Record<string, string>,
-  selection: { underlay?: string; overlay?: string[] } = {},
+  selection: { underlay?: string; overlay?: string[] } & HldContext = {},
 ): Topo {
   const uc = useCase as UseCase
   const cfgs = codeOnlyConfigs(configs ?? generateAllConfigs(devices, uc))
@@ -472,7 +513,7 @@ export function buildDesignTopology(
     }
     return all.slice(0, r.cap)
   }
-  const external = externalNodes(devices, useCase, sub => pick(HLD_ROWS.find(r => r.sub === sub)!), cfgs)
+  const external = externalNodes(devices, useCase, sub => pick(HLD_ROWS.find(r => r.sub === sub)!), cfgs, selection)
   const rows = HLD_ROWS
     .filter(r => (r.external ? external[r.sub] : devices.some(d => d.subLayer === r.sub)))
     .map(r => ({
@@ -545,6 +586,7 @@ export function buildDesignTopology(
   const links: HLDLink[] = []
   for (const { r } of rows) for (const e of external[r.sub] ?? []) {
     for (const d of e.to) links.push(e.above ? mkLink(e.id, nodeId(d), '', e.protocol) : mkLink(nodeId(d), e.id, '', e.protocol))
+    for (const d of e.up?.to ?? []) links.push(mkLink(nodeId(d), e.id, '', e.up!.protocol))
   }
   const pfws = rows.find(x => x.r.sub === 'perimeter-fw')?.devs ?? []
   if (pfws.length) for (const r of rows.find(x => x.r.sub === 'internet-edge')?.devs ?? []) {
@@ -571,11 +613,12 @@ export function buildDesignTopology(
     }
     const protocol = kind === 'fabric' ? `${underlayShort}`
       : kind === 'firewall' ? 'Transit VLAN'
-      : kind === 'peer-link' ? `${pairTech(cfgs[a.id] ?? '') ?? 'HA'} peer-link`
+      : kind === 'peer-link' ? (a.subLayer === 'site-switch' ? 'LACP trunk' : `${pairTech(cfgs[a.id] ?? '') ?? 'HA'} peer-link`)
       : kind === 'core' ? 'OSPF /31'
       : kind === 'wlc' ? 'LACP trunk'
       : kind === 'ap' ? 'PoE'
       : kind === 'campus' ? '802.1Q trunk'
+      : kind === 'site' ? 'Site LAN'
       : kind === 'host' ? 'Server access' : kind
     links.push(mkLink(nodeId(a), nodeId(b), speed, protocol, ports[0], ports[1], subnet, { isHaSync: kind === 'peer-link' }))
     linked.add([a.id, b.id].sort().join('|'))
@@ -589,6 +632,8 @@ export function buildDesignTopology(
   // Tier pairs the BOM cables that no configured port already drew.
   for (const c of LAYER_ADJACENCY) {
     if (c.from === 'firewall' && c.to === 'firewall') continue
+    // Routers at a site meet on the site switches; no cable joins them directly.
+    if (c.from === 'wan-edge' && c.to === 'wan-edge' && devices.some(d => d.subLayer === 'site-switch')) continue
     const froms = rows.find(x => x.r.sub === c.from)?.devs ?? []
     const tos = rows.find(x => x.r.sub === c.to)?.devs ?? []
     if (!froms.length || !tos.length) continue
@@ -604,36 +649,35 @@ export function buildDesignTopology(
       links.push(mkLink(nodeId(f), nodeId(t), sp, 'Cabled (BOM)', '', '', ''))
     })
   }
-  // Overlay sessions with no cable of their own (cloud transit).
-  const overlay = (fromSub: string, toSub: string, protocol: string) => {
-    const froms = rows.find(x => x.r.sub === fromSub)?.devs ?? []
-    const tos = rows.find(x => x.r.sub === toSub)?.devs ?? []
-    tos.forEach((t, i) => froms.length && links.push(mkLink(nodeId(froms[i % froms.length]), nodeId(t), '', protocol, '', '', '', { isOob: true })))
+  // Transit peering has no cable of its own.
+  for (const [i, t] of (rows.find(x => x.r.sub === 'cloud-gw')?.devs ?? []).entries()) {
+    const tr = rows.find(x => x.r.sub === 'cloud-transit')?.devs ?? []
+    if (tr.length) links.push(mkLink(nodeId(t), nodeId(tr[i % tr.length]), '', 'Transit peering', '', '', '', { isOob: true }))
   }
-  overlay('cloud-transit', 'cloud-gw', 'Transit peering')
-  overlay('cloud-transit', 'wan-edge', 'IPsec / BGP')
 
   // ── Zones, regions, tiers ─────────────────────────────────────────────────
   const caption = fabricCaption(devices, facts, cfgs,
     selection.underlay ? `${selection.underlay.toUpperCase()} underlay · ${overlayLabel(selection.overlay ?? [])} overlay (selected)` : '')
-  const fabricLabel = useCase === 'campus' ? 'CAMPUS LAN'
+  const sites = SITE_USE_CASES.includes(useCase)
+  const siteCaption = `VLAN ${SITE_VLANS.lan.id} ${SITE_VLANS.lan.name} · gateway shared by the router pair`
+  const fabricLabel = sites ? 'SITE LAN' : useCase === 'campus' ? 'CAMPUS LAN'
     : useCase === 'gpu' ? (caption.includes('lossless') ? 'LOSSLESS FABRIC' : 'GPU FABRIC') : 'FABRIC'
   const zones: SecurityZone[] = []
   const groups = [...new Set(rows.map(x => x.r.group))]
   for (const g of groups) {
     const idx = rows.map((x, i) => (x.r.group === g ? i : -1)).filter(i => i >= 0)
-    const label = g === 'cloud' ? 'CLOUD' : g === 'edge' ? 'EDGE / PERIMETER' : g === 'compute' ? 'COMPUTE' : g === 'ran' ? 'RAN' : g === 'mgmt' ? 'MANAGEMENT' : fabricLabel
-    const sub = g === 'fabric' ? caption
+    const label = g === 'cloud' ? 'CLOUD' : g === 'edge' ? 'EDGE / PERIMETER' : g === 'compute' ? (sites ? 'USERS' : 'COMPUTE') : g === 'ran' ? 'RAN' : g === 'mgmt' ? 'MANAGEMENT' : fabricLabel
+    const sub = g === 'fabric' ? (sites ? `VLAN ${SITE_VLANS.lan.id} ${SITE_VLANS.lan.name}` : caption)
       : g === 'edge' ? (pfws.length ? 'Two firewall layers with a DMZ between them' : fws.length ? 'Firewall HA cluster · routed handoff' : 'WAN transport')
       : g === 'cloud' ? 'Provider-managed · Terraform'
-      : g === 'compute' ? (useCase === 'campus' ? 'Attached to the access layer' : 'Hosts attached to the leaves')
+      : g === 'compute' ? (sites ? 'Attached to the site switches' : useCase === 'campus' ? 'Attached to the access layer' : 'Hosts attached to the leaves')
       : g === 'mgmt' ? `Management ports of ${devices.filter(d => oobPort(d)).length} devices, off the production network`
       : `eCPRI VLAN ${ORAN_FRONTHAUL_VLAN} · PTP domain ${ORAN_PTP_DOMAIN}`
     zones.push({ id: `z-${g}`, label, sublabel: sub, yStart: yOf(idx[0]) - ROW_H / 2 + 6, yEnd: yOf(idx[idx.length - 1]) + ROW_H / 2 + 6 + (rows[idx[idx.length - 1] + 1]?.r.group === 'mgmt' ? MGMT_GAP : 0), ...GROUP_ZONE[g], icon: '' })
   }
   const fabricIdx = rows.map((x, i) => (x.r.group === 'fabric' ? i : -1)).filter(i => i >= 0)
   const regions: TopoRegion[] = fabricIdx.length
-    ? [{ id: 'r-fabric', yStart: yOf(fabricIdx[0]) - 46, yEnd: yOf(fabricIdx[fabricIdx.length - 1]) + NH + 12, label: fabricLabel, protocol: caption || undefined, fill: 'rgba(56,189,248,0.10)', stroke: '#38BDF8' }]
+    ? [{ id: 'r-fabric', yStart: yOf(fabricIdx[0]) - 46, yEnd: yOf(fabricIdx[fabricIdx.length - 1]) + NH + 12, label: fabricLabel, protocol: (sites ? siteCaption : caption) || undefined, fill: 'rgba(56,189,248,0.10)', stroke: '#38BDF8' }]
     : []
   const tiers: TierLabel[] = rows.map(({ r }, i) => ({
     id: `t-${r.sub}`, y: yOf(i), side: 'right',
@@ -645,7 +689,7 @@ export function buildDesignTopology(
   const lastY = yOf(Math.max(0, rows.filter(x => x.r.group !== 'mgmt').length - 1))
   const traffic: TrafficAxis[] = rows.length > 1 ? [
     { id: 'tr-ns', axis: 'ns', label: 'NORTH–SOUTH', color: '#F87171', at: LEFT_W + 14, from: yOf(0), to: lastY },
-    ...(fabricIdx.length ? [{ id: 'tr-ew', axis: 'ew' as const, label: 'EAST–WEST', color: '#38BDF8', at: lastY + NH + 24, from: LEFT_W + 40, to: SVG_W - 40 }] : []),
+    ...(fabricIdx.length && !sites ? [{ id: 'tr-ew', axis: 'ew' as const, label: 'EAST–WEST', color: '#38BDF8', at: lastY + NH + 24, from: LEFT_W + 40, to: SVG_W - 40 }] : []),
   ] : []
 
   // ── Packet flows, only through nodes the design has ──────────────────────
@@ -670,8 +714,8 @@ export function buildDesignTopology(
       desc: 'Access point → access → distribution → wireless controller (CAPWAP tunnel)',
       nodeSeq: [id(first('ap')), id(first('access')), id(first('distribution')), id(first('wlc'))] },
     { id: 'wan', icon: '↔', label: 'Site to site', color: '#F59E0B', animDur: 2.0,
-      desc: 'WAN edge pair at a site',
-      nodeSeq: [id(first('wan-edge')), id(first('wan-edge', 1))] },
+      desc: 'Site switch → WAN edge → transport → WAN edge → switch at another site',
+      nodeSeq: [id(first('site-switch')), id(first('wan-edge')), external['ext-transport']?.length ? 'ext-wan0' : '', id(first('wan-edge', 2)), id(first('site-switch', 2))] },
     { id: 'ran', icon: '📶', label: 'RAN uplink', color: '#A78BFA', animDur: 2.4,
       desc: 'Radio → DU → CU → core',
       nodeSeq: [id(first('oran-ru')), id(first('oran-du')), id(first('oran-cu')), id(first('oran-core'))] },
@@ -699,9 +743,9 @@ const USE_CASE_TITLE: Record<string, string> = {
 
 export function buildTopology(
   devices: BOMDevice[], useCase: string, underlay: string, overlay: string[], sc: string,
-  configs?: Record<string, string>,
+  configs?: Record<string, string>, ctx: HldContext = {},
 ): Topo {
-  return buildDesignTopology(devices, useCase, sc, configs, { underlay, overlay })
+  return buildDesignTopology(devices, useCase, sc, configs, { underlay, overlay, ...ctx })
 }
 
 // ─── SVG helpers ──────────────────────────────────────────────────────────────
@@ -732,11 +776,13 @@ interface Props {
   /** Wizard inputs the configs honour, so the diagram shows what they produce (AQ4). */
   appTypes?: AppType[]
   protoFeatures?: string[]
+  cloudProviders?: string[]
+  coloProvider?: string
 }
 
 export function HLDTopologyDiagram({
   devices, useCase = 'dc', underlayProtocol = 'isis', overlayProtocols = ['vxlan_evpn'], siteCode = '',
-  appTypes = [], protoFeatures = [],
+  appTypes = [], protoFeatures = [], cloudProviders, coloProvider,
 }: Props) {
   const [selectedNode, setSelectedNode] = useState<string | null>(null)
   const [hoveredLink, setHoveredLink] = useState<string | null>(null)
@@ -751,8 +797,8 @@ export function HLDTopologyDiagram({
     [devices, useCase, appTypes, protoFeatures],
   )
   const topo = useMemo(
-    () => buildTopology(devices, useCase, underlayProtocol, overlayProtocols, siteCode, configs),
-    [devices, useCase, underlayProtocol, overlayProtocols, siteCode, configs],
+    () => buildTopology(devices, useCase, underlayProtocol, overlayProtocols, siteCode, configs, { cloudProviders, coloProvider }),
+    [devices, useCase, underlayProtocol, overlayProtocols, siteCode, configs, cloudProviders, coloProvider],
   )
 
   // C2: per-node health overlay — simulated telemetry snapshot, keyed by node id.

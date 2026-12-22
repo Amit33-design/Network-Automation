@@ -23,7 +23,7 @@ import type { ValidationResult } from '@/lib/config-validator'
 
 /** Tiers touched during a push, in the order they must be changed. */
 const DEPLOY_ORDER = [
-  'oob-switch', 'dmz-switch', 'internet-edge', 'perimeter-fw', 'firewall', 'load-balancer', 'wan-edge', 'core', 'spine', 'distribution', 'wlc', 'leaf', 'access',
+  'oob-switch', 'dmz-switch', 'internet-edge', 'perimeter-fw', 'firewall', 'load-balancer', 'wan-edge', 'site-switch', 'core', 'spine', 'distribution', 'wlc', 'leaf', 'access',
   'oran-core', 'oran-cu', 'oran-midhaul', 'oran-fronthaul', 'oran-du', 'oran-ru',
 ]
 
@@ -36,6 +36,7 @@ const ORDER_RATIONALE: Record<string, string> = {
   'load-balancer': 'Standby unit first, then fail over and change the other.',
   firewall: 'Verify HA state before and after; a failover mid-change loses sessions.',
   'wan-edge': 'One at a time; confirm the peer holds the routes before touching the second.',
+  'site-switch': 'One at a time; confirm the other switch and router still carry the site gateway.',
   core: 'One at a time; verify the IGP reconverges and the STP root is unchanged.',
   spine: 'One at a time; every leaf loses a path per spine, so confirm ECMP reconverges.',
   distribution: 'In HA pairs; verify FHRP mastership and access uplinks after each.',

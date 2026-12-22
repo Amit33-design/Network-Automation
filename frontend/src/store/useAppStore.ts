@@ -149,6 +149,15 @@ const DEFAULT_STATE: AppState = {
   _savedAt: Date.now(),
 }
 
+/** A WAN of one site connects nothing, so these start with more (AQ17). */
+const DEFAULT_SITES: Partial<Record<UseCase, number>> = { wan: 4, multisite: 2, multicloud: 2, aviatrix: 2 }
+const sitesFor = (u: UseCase | '') => (u && DEFAULT_SITES[u]) || 1
+
+/** Moves the site count to the new use case's default, unless the user set one. */
+function defaultSites(s: { useCase: UseCase | ''; numSites: number }, next: UseCase | '') {
+  return s.numSites === sitesFor(s.useCase) || s.numSites === 1 ? { numSites: sitesFor(next) } : {}
+}
+
 export const useAppStore = create<AppStore>()(
   persist(
     (set) => ({
@@ -158,7 +167,7 @@ export const useAppStore = create<AppStore>()(
       nextStep: () => set(s => ({ step: Math.min(s.step + 1, 6) })),
       prevStep: () => set(s => ({ step: Math.max(s.step - 1, 1) })),
 
-      setUseCase: useCase => set({ useCase, configs: {}, devices: [], cabling: [], optics: [] }),
+      setUseCase: useCase => set(s => ({ useCase, ...defaultSites(s, useCase), configs: {}, devices: [], cabling: [], optics: [] })),
       setAppTypes: appTypes => set({ appTypes }),
       setSiteName: siteName => set({ siteName }),
       setSiteCode: siteCode => set({ siteCode }),

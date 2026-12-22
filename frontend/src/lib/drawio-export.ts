@@ -52,6 +52,7 @@ const COLOR: Record<string, string> = {
   'perimeter-fw': '#f8cecc',
   'dmz-switch': '#ffe6cc',
   'load-balancer': '#e1d5e7',
+  'site-switch': '#f8cecc',
   'oob-switch': '#f5f5f5',
   wlc: '#d5e8d4',
   ap: '#f5f5f5',
@@ -67,7 +68,7 @@ const COLOR: Record<string, string> = {
  */
 const ROW_ORDER = [
   'internet-edge', 'perimeter-fw', 'dmz-switch', 'load-balancer',
-  'firewall', 'wan-edge', 'core', 'spine', 'cloud-transit', 'cloud-gw',
+  'firewall', 'cloud-gw', 'cloud-transit', 'wan-edge', 'site-switch', 'core', 'spine',
   'distribution', 'wlc', 'leaf', 'access', 'ap', 'oran-cu', 'oran-du', 'oran-fronthaul',
   'oran-ru', 'gpu-compute', 'oob-switch',
 ]

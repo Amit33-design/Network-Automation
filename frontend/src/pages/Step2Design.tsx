@@ -256,13 +256,13 @@ export function Step2Design() {
   const { useCase, scale, siteCode, linkDistances, devices, setDevices,
           totalEndpoints, bandwidthPerServer, oversubscription,
           underlayProtocol, compliance, vendorPrefs, overlayProtocols,
-          trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, numSites, budgetTier, appTypes, protoFeatures,
+          trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, numSites, budgetTier, cloudProviders, coloProvider, appTypes, protoFeatures,
           nextStep, prevStep } = useAppStore()
   const [activeTab, setActiveTab] = useState<Tab>('devices')
 
   const { summary, grandTotal, devices: generatedDevices } = useMemo(
-    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier }),
-    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier]
+    () => buildBOM({ useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier, cloudProviders }),
+    [useCase, scale, siteCode, totalEndpoints, bandwidthPerServer, oversubscription, vendorPrefs, trafficPattern, firewallModel, campusTopology, perimeterDesign, campusWireless, overlayProtocols, numSites, budgetTier, cloudProviders]
   )
 
   useEffect(() => { setDevices(generatedDevices) }, [generatedDevices, setDevices])
@@ -641,6 +641,8 @@ export function Step2Design() {
             siteCode={siteCode}
             appTypes={appTypes}
             protoFeatures={protoFeatures}
+            cloudProviders={cloudProviders}
+            coloProvider={coloProvider}
           />
         </div>
       )}

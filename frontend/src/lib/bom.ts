@@ -2,6 +2,7 @@ import type { AppState, BOMDevice, BudgetTier, CampusTopology, CampusWireless, P
 import { PRODUCTS } from './products'
 import { peerLinkPorts, wlcLinks, wirelessControl, handoffPeers, leafHostPortMax, campusBlocks, campusDownlinkMax } from './configgen'
 import { oobSwitchCount, perimeterPortMap } from './perimeter'
+import { SITE_USER_PORTS, siteLan, sitePortMap } from './branch'
 
 // ── Scale definitions ────────────────────────────────────────────────────────
 
@@ -293,6 +294,7 @@ const ROLE_CODE: Record<string, string> = {
   'dmz-switch':       'DMZ',
   'load-balancer':    'LB',
   'oob-switch':       'OOB',
+  'site-switch':      'SW',
 }
 
 export const GPUS_PER_SERVER = 8
@@ -367,6 +369,7 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
   campusWireless?: CampusWireless
   overlayProtocols?: string[]
   numSites?: number
+  cloudProviders?: string[]
   budgetTier?: BudgetTier
 }): BOMDevice[] {
   const useCase = (state.useCase || 'dc') as UseCase
@@ -460,17 +463,10 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
       if (needFirewall) scaleDef['firewall'] = distCount <= 4 ? 2 : 4
 
     } else if (useCase === 'wan') {
-      const wanProdId = prefs['wan-edge']
-      const wanSku = wanProdId ? PRODUCTS.find(p => p.id === wanProdId) : undefined
-      const portsPerRouter = Math.max(1, wanSku?.ports ?? 4)
-      const byEndpoints = Math.max(2, Math.ceil(endpointCount / portsPerRouter / 100))
-      // AA3: a WAN is a set of SITES, and every site needs its own edge router
-      // (a pair when the design is dual-redundant). Sizing from endpoints alone
-      // produced 6 routers for an 8-site network — fewer routers than sites, so
-      // two sites had no edge at all.
-      const bySites = Math.max(1, numSites) * 2
-      const rawWan = Math.max(byEndpoints, bySites)
-      const wanCount = rawWan % 2 === 0 ? rawWan : rawWan + 1
+      // A site is a router pair, so the site count decides the router count
+      // (AA3). Endpoints used to add pairs too, and every extra pair became
+      // another SD-WAN site: 4 sites with 10,000 users were built as 13.
+      const wanCount = numSites * 2
       scaleDef = { 'wan-edge': wanCount }
 
     } else if (useCase === 'multisite') {
@@ -511,7 +507,7 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
     } else if (useCase === 'multicloud' || useCase === 'aviatrix') {
       // Cloud virtual appliances: transit gateways per site, spoke gateways per endpoint group
       const transitCount = Math.max(1, numSites)
-      const gwCount = Math.max(2, Math.ceil(endpointCount / 500))
+      const gwCount = Math.max(2, state.cloudProviders?.length ?? 0, Math.ceil(endpointCount / 500))
       // AA2: a multicloud design used to contain ONLY cloud gateways and
       // transit VPCs, so its endpoints had nothing on the ground to attach to
       // and the tunnels had no on-premises termination. Each site gets an edge
@@ -541,6 +537,13 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
     // No controller in the BOM where the vendor runs it in its cloud or on the
     // firewall; `''` in the preference map says so.
     scaleDef = { ...scaleDef, ...(prefs.wlc ? { wlc: 2 } : {}), ap: aps }
+  }
+
+  // AQ17: a WAN or multicloud site is a router pair with a switch pair behind it.
+  if (SITE_USE_CASES.has(useCase)) {
+    const routers = scaleDef['wan-edge'] ?? 2 * (scaleDef['cloud-transit'] ?? 1)
+    scaleDef = { ...scaleDef, 'wan-edge': routers, 'site-switch': routers }
+    prefs['site-switch'] = serviceSku('site-switch', state.vendorPrefs ?? [])
   }
 
   if (Object.keys(perimeter).length) {
@@ -694,6 +697,7 @@ export function buildDeviceList(state: Pick<AppState, 'useCase' | 'scale' | 'sit
 }
 
 const OOB_USE_CASES = new Set<UseCase>(['dc', 'gpu', 'campus', 'multisite'])
+const SITE_USE_CASES = new Set<UseCase>(['wan', 'multicloud', 'aviatrix'])
 const PERIMETER_USE_CASES = new Set<UseCase>(['dc', 'campus', 'multisite'])
 
 /**
@@ -717,9 +721,10 @@ export function perimeterTiers(d: { design?: PerimeterDesign; useCase: UseCase; 
 const SERVICE_SKUS: Record<string, Record<string, string>> = {
   'internet-edge': { Juniper: 'juniper-mx204' },
   'dmz-switch':    { Arista: 'arista-7050sx3', Juniper: 'juniper-ex4650', 'HPE Aruba': 'aruba-cx8325-48y', 'Extreme Networks': 'extreme-5720' },
+  'site-switch':   { Arista: 'arista-720xp', Juniper: 'juniper-ex4400', 'HPE Aruba': 'aruba-cx6300', 'Extreme Networks': 'extreme-5420' },
   'oob-switch':    { Arista: 'arista-7010t', Juniper: 'juniper-ex4400', 'HPE Aruba': 'aruba-cx6300', 'Extreme Networks': 'extreme-5420' },
 }
-const SERVICE_DEFAULT: Record<string, string> = { 'internet-edge': 'c8300-inet', 'dmz-switch': 'cat9300x-24y', 'oob-switch': 'cat9200l-oob' }
+const SERVICE_DEFAULT: Record<string, string> = { 'internet-edge': 'c8300-inet', 'dmz-switch': 'cat9300x-24y', 'oob-switch': 'cat9200l-oob', 'site-switch': 'cat9200' }
 
 function serviceSku(role: string, vendorPrefs: string[]): string {
   // The last preference wins, as in resolvePrefs.
@@ -772,6 +777,7 @@ export function buildBOM(state: Pick<AppState, 'useCase' | 'scale' | 'siteCode'>
   campusWireless?: CampusWireless
   overlayProtocols?: string[]
   numSites?: number
+  cloudProviders?: string[]
   budgetTier?: BudgetTier
 }): {
   devices: BOMDevice[]
@@ -855,6 +861,7 @@ const ROLE_DEFAULT_POWER_W: Record<string, number> = {
   'dmz-switch': 400,
   'load-balancer': 450,
   'oob-switch': 150,
+  'site-switch': 400,
   wlc: 400,
   ap: 25,
   'cloud-gw': 0,
@@ -1156,7 +1163,8 @@ const LAYER_CONNECTS: Array<{
   // campus tiers, so a WAN design billed ZERO circuits and an O-RAN design
   // billed ZERO fronthaul — the eCPRI fronthaul is the defining link of an
   // O-RAN network, and a 937-device / $11.8M design quoted none of it.
-  { from: 'wan-edge',     to: 'wan-edge',     key: 'wan-edge'      },
+  // Not where the sites have switches: no config uses a router-to-router cable (AQ17).
+  { from: 'wan-edge',     to: 'wan-edge',     key: 'wan-edge', unlessLayer: 'site-switch' },
   { from: 'oran-ru',      to: 'oran-fronthaul', key: 'oran-fronthaul' },
   { from: 'oran-fronthaul', to: 'oran-du',    key: 'oran-midhaul'  },
   { from: 'oran-du',      to: 'oran-midhaul', key: 'oran-midhaul'  },
@@ -1273,16 +1281,17 @@ export function buildCabling(
   // Billed from the port plan itself, so the count is what the configs use.
   const layerOf = new Map(devices.map(d => [d.hostname, d.subLayer]))
   const service = new Map<string, number>()
-  for (const p of perimeterPortMap(devices)) {
+  for (const p of [...perimeterPortMap(devices), ...sitePortMap(devices)]) {
     const k = `${layerOf.get(p.a.device)}|${layerOf.get(p.b.device)}`
     service.set(k, (service.get(k) ?? 0) + 1)
   }
   for (const [k, qty] of service) {
     const [from, to] = k.split('|')
+    const site = to === 'site-switch'
     const oob = from === 'oob-switch'
-    const distM = oob ? (linkDistances.oob ?? 20) : (linkDistances.perimeter ?? 3)
-    const speed = oob ? '1G' : from === to ? linkSpeed(byLayer[from][0], byLayer[from][0]) : '10G'
-    const cable = oob ? CAT6A : selectCable(distM, speed)
+    const distM = oob ? (linkDistances.oob ?? 20) : site ? 3 : (linkDistances.perimeter ?? 3)
+    const speed = oob || site ? '1G' : from === to ? linkSpeed(byLayer[from][0], byLayer[from][0]) : '10G'
+    const cable = oob || site ? CAT6A : selectCable(distM, speed)
     const unit = cable.unitCost + cable.costPerM * distM
     links.push({
       id: `cable-${id++}`, medium: cable.medium, fromLayer: from, toLayer: to,
@@ -1601,6 +1610,25 @@ export function validateBOM(
     if (wanEdges.length < 2) {
       issues.push({ severity: 'error', category: 'redundancy',
         message: 'Only 1 WAN edge router — no WAN redundancy.' })
+    }
+  }
+
+  // ── Site access (AQ17) ──
+  const siteSwitches = devices.filter(d => d.subLayer === 'site-switch').length
+  if (siteSwitches > 0) {
+    const sites = Math.ceil(wanEdges.length / 2)
+    const perSite = Math.ceil(endpoints / sites)
+    const ports = 2 * SITE_USER_PORTS
+    if (uc === 'wan' && perSite > ports) {
+      issues.push({ severity: 'warning', category: 'capacity',
+        message: `About ${perSite} endpoints per site, but each site's switch pair has ${ports} user ports. Raise the number of sites, or design the larger sites as a campus behind these routers.` })
+    }
+    if (sites === 1 && uc === 'wan') {
+      issues.push({ severity: 'warning', category: 'capacity',
+        message: 'A WAN with one site has nothing to connect to. Set the number of sites in Requirements.' })
+    }
+    if (!devices.some(d => d.subLayer === 'site-switch' && siteLan(d, devices))) {
+      issues.push({ severity: 'warning', category: 'capacity', message: 'These WAN routers have no generated LAN port, so the site switches are not cabled.' })
     }
   }
 

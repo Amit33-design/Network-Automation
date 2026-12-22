@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
+import { SITE_VLANS, siteLan, sitePortMap } from '@/lib/branch'
 import { dmzSwitchPorts, internetEdgePorts, oobPort, oobSwitchPorts, OOB_VLAN, PERIMETER_VLANS } from '@/lib/perimeter'
 import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, campusCoreLinks, handoffPeers, wlcLinks, accessApPorts, wirelessControl, WLAN_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
 import { LAYER_ADJACENCY } from '@/lib/bom'
@@ -465,7 +466,8 @@ function buildTieredLLD(
       const cloud = r.subLayer.startsWith('cloud-')
       const n = mkNode(`${r.subLayer}-${i}`, d.hostname, d.model, r.tier, d.vendor, xs[i], y0 + 50, W, 120, {
         interfaces: rowsIf,
-        configLines: cloud ? ['Provisioned by Terraform — no device CLI'] : border.has(d.id) ? ['Border leaf — firewall handoff'] : [],
+        configLines: cloud ? ['Provisioned by Terraform — no device CLI'] : border.has(d.id) ? ['Border leaf — firewall handoff']
+          : d.subLayer === 'wan-edge' && siteLan(d, devices) ? [`LAN gateway ${siteLan(d, devices)!.lan.vip} (shared)`] : [],
       })
       nodes.push(n); nodeOf.set(d.hostname, n)
     })
@@ -481,18 +483,23 @@ function buildTieredLLD(
   }
   // 1. Peers the configs name.
   const peered = new Set<string>()
+  const siteCables = sitePortMap(devices)
   for (const [host, ifs] of view) for (const x of ifs) {
     if (!x.peer || !shownHosts.has(x.peer)) continue
     const back = view.get(x.peer)?.find(y => y.peer === host)
-    const proto = x.kind === 'handoff' ? 'Routed handoff' : /F1/.test(x.name) ? 'F1 (SCTP / GTP-U)' : /eCPRI/.test(x.name) ? 'eCPRI 7.2x' : 'eBGP underlay'
-    add(x.peer, host, back?.name ?? '—', x.name, proto, { subnet: x.ip })
+    const proto = x.ip.startsWith('access VLAN') ? x.ip.slice(7) : x.kind === 'handoff' ? 'Routed handoff' : /F1/.test(x.name) ? 'F1 (SCTP / GTP-U)' : /eCPRI/.test(x.name) ? 'eCPRI 7.2x' : 'eBGP underlay'
+    const cable = back ? undefined : siteCables.find(p => p.b.device === host && p.b.iface === x.name)
+    add(x.peer, host, back?.name ?? cable?.a.iface ?? '—', x.name, proto, { subnet: x.ip })
     peered.add([host, x.peer].sort().join('|'))
   }
+  const site = shownRows.find(x => x.r.subLayer === 'site-switch')?.devs ?? []
+  for (let i = 0; i + 1 < site.length; i += 2) add(site[i].hostname, site[i + 1].hostname, '47-48', '47-48', 'LACP trunk', { isDashed: true })
   // 2. Tier pairs the BOM cables, where no config peer already drew them.
   for (const c of LAYER_ADJACENCY) {
     const froms = shownRows.find(x => x.r.subLayer === c.from)?.devs ?? []
     const tos = shownRows.find(x => x.r.subLayer === c.to)?.devs ?? []
     if (!froms.length || !tos.length) continue
+    if (c.from === 'wan-edge' && c.to === 'wan-edge' && site.length) continue
     if (c.from === c.to) {
       // Same-tier runs pair consecutive members (an HA / site pair).
       for (let i = 0; i + 1 < froms.length; i += 2) add(froms[i].hostname, froms[i + 1].hostname, '—', '—', 'HA pair', { isDashed: true })
@@ -517,10 +524,13 @@ function buildTieredLLD(
   }
 }
 
+const SITE_ROW = row('site-switch', 'access', 'SITE SWITCHES', `VLAN ${SITE_VLANS.lan.id} ${SITE_VLANS.lan.name} · gateway shared by the router pair`, 'green', 6)
+
 function buildWANLLD(devices: BOMDevice[], sc: string): LLDTopo {
   return buildTieredLLD(devices, sc, 'wan', [
     row('sdwan-controller', 'core', 'SD-WAN CONTROLLERS', 'vManage · vSmart · vBond', 'purple'),
-    row('wan-edge', 'wan', 'WAN EDGE', 'Dual-router sites · system-ip · VPN 1 LAN / VPN 2 guest', 'amber', 6),
+    row('wan-edge', 'wan', 'WAN EDGE', 'Two routers per site', 'amber', 6),
+    SITE_ROW,
   ], { title: 'WAN LLD' })
 }
 
@@ -538,7 +548,8 @@ const cloudRows = (edgeLabel: string): RowSpec[] => [
   row('cloud-transit', 'transit', 'CLOUD TRANSIT', 'Transit gateways · provider-managed routing (Terraform)', 'teal'),
   row('cloud-gw', 'cloud', 'CLOUD GATEWAYS', 'Spoke / VPC gateways (Terraform)', 'blue'),
   row('sdwan-controller', 'core', 'SD-WAN CONTROLLERS', 'vManage · vSmart · vBond', 'purple'),
-  row('wan-edge', 'wan', edgeLabel, 'On-prem on-ramp pair per site · IPsec to the cloud transit', 'amber'),
+  row('wan-edge', 'wan', edgeLabel, 'On-prem on-ramp pair per site · IPsec to the cloud transit', 'amber', 6),
+  SITE_ROW,
 ]
 const CLOUD_OVERLAY = [
   { from: 'cloud-transit', to: 'cloud-gw', protocol: 'Transit peering' },
@@ -619,6 +630,14 @@ function withPerimeter(base: LLDTopo, devices: BOMDevice[], useCase: string): LL
     nodes.push(n); nodeOf.set('INTERNET', n)
     zones.push({ id: 'z-internet', label: 'INTERNET', sublabel: 'Outside this design', yStart: 0, yEnd: 118, fill: ROW_FILLS.amber[0], stroke: '#94A3B8' })
     y = 118
+  }
+  const wan = useCase === 'wan' ? of('wan-edge').slice(0, 6) : []
+  if (wan.length) {
+    const n = mkNode('ext-wan', 'WAN PROVIDERS', 'Internet / MPLS circuits (external)', 'internet', 'External', LEFT_W + (CONTENT_W - 210) / 2, 62, 210, 44, {})
+    nodes.push(n); nodeOf.set(n.hostname, n)
+    zones.push({ id: 'z-transport', label: 'TRANSPORT', sublabel: 'Outside this design', yStart: 0, yEnd: 118, fill: ROW_FILLS.amber[0], stroke: '#94A3B8' })
+    y = 118
+    for (const d of wan) link('WAN PROVIDERS', d.hostname, '—', fabricInterfaceView(d, devices, uc).find(v => v.kind === 'fabric')?.name ?? 'WAN uplink', 'Provider circuit')
   }
   place(edge, () => 'wan', 'z-internet-edge', 'INTERNET EDGE', 'eBGP to two providers · shared gateway address toward the firewalls', 170, 'amber')
   place(pfw, () => 'dmz', 'z-perimeter-fw', 'PERIMETER FIREWALL', 'NAT and published services', 190, 'red')

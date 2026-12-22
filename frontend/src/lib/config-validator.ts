@@ -194,7 +194,9 @@ function checkSingleUnderlay(
 function checkDuplicateRouterIds(configs: Record<string, string>): ValidationCheck {
   const ridMap = extractRouterIds(configs)
   const dupes: { ip: string; hosts: string[] }[] = []
-  for (const [ip, hosts] of ridMap) {
+  for (const [ip, found] of ridMap) {
+    // One router using its ID for both OSPF and BGP is normal (AQ17).
+    const hosts = [...new Set(found)]
     if (hosts.length > 1) dupes.push({ ip, hosts })
   }
 
