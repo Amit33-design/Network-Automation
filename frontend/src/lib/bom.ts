@@ -4,6 +4,7 @@ import { peerLinkPorts, wlcLinks, wirelessControl, handoffPeers, leafHostPortMax
 import { oobSwitchCount, perimeterPortMap } from './perimeter'
 import { dciPortCount, dciPortMap } from './dci'
 import { MAX_FABRIC_SITES, siteGroups } from './site-plan'
+import { oranPortMap, oranRun, oranTiers } from './oran-plant'
 import { SITE_USER_PORTS, siteLan, sitePortMap } from './branch'
 
 // ── Scale definitions ────────────────────────────────────────────────────────
@@ -19,7 +20,7 @@ const SCALE_DEFS: Record<Scale, Record<UseCase, RoleCounts>> = {
     multisite:  { spine: 2, leaf: 4, 'wan-edge': 2 },
     multicloud: { 'cloud-transit': 1, 'cloud-gw': 2 },
     aviatrix:   { 'cloud-transit': 1, 'cloud-gw': 2 },
-    oran:       { 'oran-cu': 1, 'oran-du': 2, 'oran-ru': 4, 'oran-fronthaul': 1, 'oran-midhaul': 1, 'oran-core': 1, 'oran-timing': 1 },
+    oran:       oranTiers(4),
   },
   medium: {
     dc:         { spine: 4, leaf: 8, firewall: 2 },
@@ -29,7 +30,7 @@ const SCALE_DEFS: Record<Scale, Record<UseCase, RoleCounts>> = {
     multisite:  { spine: 4, leaf: 8, 'wan-edge': 4, firewall: 2 },
     multicloud: { 'cloud-transit': 2, 'cloud-gw': 4 },
     aviatrix:   { 'cloud-transit': 2, 'cloud-gw': 4 },
-    oran:       { 'oran-cu': 2, 'oran-du': 4, 'oran-ru': 12, 'oran-fronthaul': 2, 'oran-midhaul': 2, 'oran-core': 2, 'oran-timing': 1 },
+    oran:       oranTiers(12),
   },
   large: {
     dc:         { spine: 8, leaf: 24, firewall: 4 },
@@ -39,7 +40,7 @@ const SCALE_DEFS: Record<Scale, Record<UseCase, RoleCounts>> = {
     multisite:  { spine: 8, leaf: 24, 'wan-edge': 8, firewall: 4 },
     multicloud: { 'cloud-transit': 4, 'cloud-gw': 8 },
     aviatrix:   { 'cloud-transit': 4, 'cloud-gw': 8 },
-    oran:       { 'oran-cu': 4, 'oran-du': 8, 'oran-ru': 32, 'oran-fronthaul': 4, 'oran-midhaul': 4, 'oran-core': 4, 'oran-timing': 2 },
+    oran:       oranTiers(32),
   },
 }
 
@@ -505,28 +506,9 @@ function buildFabricDevices(state: DeviceListState): BOMDevice[] {
       }
 
     } else if (useCase === 'oran') {
-      // O-RAN: endpoints = radio units (antennas/cells)
-      const ruCount = Math.max(1, endpointCount)
-      // Each DU serves ~3 RUs, each CU serves ~4 DUs
-      const duCount = Math.max(1, Math.ceil(ruCount / 3))
-      const cuCount = Math.max(1, Math.ceil(duCount / 4))
-      // Fronthaul switches: each switch ports ~12 RUs (using downlink ports)
-      const fhProdId = prefs['oran-fronthaul']
-      const fhSku = fhProdId ? PRODUCTS.find(p => p.id === fhProdId) : undefined
-      const fhDownlinks = Math.max(1, (fhSku?.ports ?? 48) - (fhSku?.uplinks ?? 6))
-      const rawFh = Math.ceil(ruCount / fhDownlinks)
-      const fhCount = rawFh % 2 === 0 ? rawFh : rawFh + 1
-      // Midhaul routers: aggregate fronthaul switches
-      const mhProdId = prefs['oran-midhaul']
-      const mhSku = mhProdId ? PRODUCTS.find(p => p.id === mhProdId) : undefined
-      const mhDownlinks = Math.max(1, (mhSku?.ports ?? 20) - (mhSku?.uplinks ?? 4))
-      const rawMh = Math.max(1, Math.ceil(fhCount / mhDownlinks))
-      const mhCount = rawMh % 2 === 0 ? rawMh : rawMh + 1
-      scaleDef = {
-        'oran-cu': cuCount, 'oran-du': duCount, 'oran-ru': ruCount,
-        'oran-fronthaul': fhCount, 'oran-midhaul': mhCount,
-        'oran-core': Math.max(1, cuCount), 'oran-timing': Math.max(1, Math.ceil(ruCount / 32)),
-      }
+      // Endpoints are radios. Every other tier follows from the ports the
+      // radios and servers land on (AQ20), not from the radio count alone.
+      scaleDef = oranTiers(endpointCount)
 
     } else if (useCase === 'multicloud' || useCase === 'aviatrix') {
       // Cloud virtual appliances: transit gateways per site, spoke gateways per endpoint group
@@ -893,8 +875,6 @@ const ROLE_DEFAULT_POWER_W: Record<string, number> = {
   'oran-cu': 800,
   'oran-du': 600,
   'oran-ru': 350,
-  'oran-fronthaul': 480,
-  'oran-midhaul': 600,
   'oran-core': 1000,
   'oran-timing': 50,
   'gpu-compute': 6500,
@@ -1183,18 +1163,10 @@ const LAYER_CONNECTS: Array<{
   // is not a VTEP and carries no tenant VRF, so it had nothing to route the
   // firewall's traffic into — the handoff was architecturally impossible.
   { from: 'firewall',     to: 'leaf',         key: 'spine-leaf'  },
-  // AA1: WAN and O-RAN adjacencies. LAYER_CONNECTS modelled only the DC and
-  // campus tiers, so a WAN design billed ZERO circuits and an O-RAN design
-  // billed ZERO fronthaul — the eCPRI fronthaul is the defining link of an
-  // O-RAN network, and a 937-device / $11.8M design quoted none of it.
+  // AA1: a WAN design used to bill ZERO circuits. O-RAN cables come from its
+  // own port plan (AQ20), below.
   // Not where the sites have switches: no config uses a router-to-router cable (AQ17).
   { from: 'wan-edge',     to: 'wan-edge',     key: 'wan-edge', unlessLayer: 'site-switch' },
-  { from: 'oran-ru',      to: 'oran-fronthaul', key: 'oran-fronthaul' },
-  { from: 'oran-fronthaul', to: 'oran-du',    key: 'oran-midhaul'  },
-  { from: 'oran-du',      to: 'oran-midhaul', key: 'oran-midhaul'  },
-  { from: 'oran-midhaul', to: 'oran-cu',      key: 'oran-backhaul' },
-  { from: 'oran-cu',      to: 'oran-core',    key: 'oran-backhaul' },
-  { from: 'oran-timing',  to: 'oran-fronthaul', key: 'oran-fronthaul' },
 ]
 
 /** Which tiers the BOM cables to which — read by the LLD so it draws only links that are billed (AO4). */
@@ -1205,9 +1177,6 @@ const EXTRA_LINK_DISTANCES: Record<string, number> = {
   'campus-services': 20,    // controllers sit with the distribution pair
   'access-ap':      50,     // horizontal copper, 90 m at most
   'wlc-rp':         3,
-  'oran-fronthaul': 300,    // RU → cell-site switch, typically <1 km
-  'oran-midhaul':   2000,   // cell site → aggregation
-  'oran-backhaul':  10000,  // aggregation → regional core
 }
 
 /** Leaves that own the north-south firewall handoff — mirrors configgen. */
@@ -1275,12 +1244,6 @@ export function buildCabling(
       // Site-to-site circuits: one WAN uplink per edge router (each site's
       // pair gives the site a primary and a backup path).
       qty = froms.length
-    } else if (conn.from.startsWith('oran-') || conn.to.startsWith('oran-')) {
-      // O-RAN is a cascade, not a mesh: every downstream element homes to one
-      // upstream element (dual-homed where the upstream tier is redundant).
-      const downstream = Math.max(froms.length, tos.length)
-      const upstream = Math.min(froms.length, tos.length)
-      qty = downstream * Math.min(2, Math.max(1, upstream))
     } else if (conn.to === 'ap') {
       qty = tos.length
     } else if (conn.to === 'wlc') {
@@ -1336,6 +1299,25 @@ export function buildCabling(
       id: `cable-${id++}`, medium: cable.medium, fromLayer: from, toLayer: to,
       fromDevice: `${byLayer[from].length}x ${from}`, toDevice: `${byLayer[to].length}x ${to}`,
       cableType: cable.type, speed, lengthM: distM, quantity: qty,
+      pricePerUnit: Math.round(unit), totalPrice: Math.round(unit * qty),
+    })
+  }
+
+  // ── O-RAN (AQ20) ──
+  const oran = new Map<string, number>()
+  for (const p of oranPortMap(devices)) {
+    const k = `${layerOf.get(p.a.device)}|${layerOf.get(p.b.device)}`
+    oran.set(k, (oran.get(k) ?? 0) + 1)
+  }
+  for (const [k, qty] of oran) {
+    const [from, to] = k.split('|')
+    const { lengthM, speed } = oranRun(from, to)
+    const cable = selectCable(lengthM, speed)
+    const unit = cable.unitCost + cable.costPerM * lengthM
+    links.push({
+      id: `cable-${id++}`, medium: cable.medium, fromLayer: from, toLayer: to,
+      fromDevice: `${byLayer[from].length}x ${from}`, toDevice: `${byLayer[to].length}x ${to}`,
+      cableType: cable.type, speed, lengthM, quantity: qty,
       pricePerUnit: Math.round(unit), totalPrice: Math.round(unit * qty),
     })
   }

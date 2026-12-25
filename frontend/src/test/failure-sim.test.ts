@@ -46,12 +46,17 @@ describe('failure impact', () => {
     }
   })
 
-  it('reports a single point of failure: one fronthaul switch cuts off its radios', () => {
-    const { devices, fail } = design('oran', 'small')
+  it('reports a single point of failure: one access switch cuts off its access points', () => {
+    const { devices, fail } = design('campus')
     const layer = new Map(devices.map(d => [d.hostname, d.subLayer as string]))
-    const cut = fail('oran-fronthaul').isolated
+    const cut = fail('access').isolated
     expect(cut.length).toBeGreaterThan(0)
-    expect(cut.some(h => layer.get(h) === 'oran-ru')).toBe(true)
+    expect(cut.some(h => layer.get(h) === 'ap')).toBe(true)
+  })
+
+  it('AQ20: no single O-RAN switch or router cuts anything off', () => {
+    const { fail } = design('oran', 'small')
+    for (const t of ['oran-fronthaul', 'oran-midhaul', 'oran-timing', 'oran-core'] as const) expect(fail(t).isolated, t).toEqual([])
   })
 
   it('traffic never transits a firewall, an access switch or a server', () => {

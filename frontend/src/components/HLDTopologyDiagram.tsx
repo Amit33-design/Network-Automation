@@ -17,6 +17,12 @@ import { deviceIcon, IconGlobe } from '@/components/icons'
 import { CloseButton } from '@/components/ui/CloseButton'
 import { EmptyState } from '@/components/ui/EmptyState'
 
+const oranLinkLabel = (a: string, b: string) => {
+  const has = (x: string) => a === `oran-${x}` || b === `oran-${x}`
+  return has('timing') ? 'PTP + SyncE' : has('ru') || (has('du') && has('fronthaul')) ? 'eCPRI' : has('fronthaul') ? 'M-plane'
+    : has('du') || has('cu') ? 'F1 /31' : has('core') ? 'N3 /31' : 'IS-IS + SR'
+}
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface HLDNode {
@@ -484,12 +490,12 @@ const HLD_ROWS: HldRowSpec[] = [
   { sub: 'ext-servers',      layer: 'host',         label: 'SERVERS',            cap: 4, group: 'compute', external: true },
   { sub: 'ext-clients',      layer: 'host',         label: 'CLIENTS',            cap: 2, group: 'compute', external: true },
   { sub: 'oran-core',        layer: 'oran-core',    label: '5GC / UPF',          cap: 2, group: 'ran' },
-  { sub: 'oran-midhaul',     layer: 'oran-midhaul', label: 'MIDHAUL',            cap: 2, group: 'ran' },
   { sub: 'oran-cu',          layer: 'oran-cu',      label: 'O-CU',               cap: 2, group: 'ran' },
-  { sub: 'oran-timing',      layer: 'oran-timing',  label: 'PTP TIMING',         cap: 2, group: 'ran' },
-  { sub: 'oran-fronthaul',   layer: 'oran-fronthaul', label: 'FRONTHAUL SW',     cap: 4, group: 'ran' },
+  { sub: 'oran-midhaul',     layer: 'oran-midhaul', label: 'MIDHAUL',            cap: 2, group: 'ran' },
   { sub: 'oran-du',          layer: 'oran-du',      label: 'O-DU',               cap: 4, group: 'ran' },
+  { sub: 'oran-fronthaul',   layer: 'oran-fronthaul', label: 'FRONTHAUL SW',     cap: 4, group: 'ran' },
   { sub: 'oran-ru',          layer: 'oran-ru',      label: 'O-RU (RADIO)',       cap: 6, group: 'ran' },
+  { sub: 'oran-timing',      layer: 'oran-timing',  label: 'PTP TIMING',         cap: 2, group: 'ran' },
   { sub: 'oob-switch',       layer: 'oob',          label: 'OUT-OF-BAND',        cap: 4, group: 'mgmt' },
 ]
 
@@ -702,6 +708,7 @@ export function buildDesignTopology(
       : kind === 'campus' ? '802.1Q trunk'
       : kind === 'site' ? 'Site LAN'
       : kind === 'dci' ? 'eBGP /31'
+      : kind === 'oran' ? oranLinkLabel(a.subLayer, b.subLayer)
       : kind === 'host' ? 'Server access' : kind
     const down = rowOf(a) <= rowOf(b)
     links.push(mkLink(nodeId(down ? a : b), nodeId(down ? b : a), speed, protocol, ports[down ? 0 : 1], ports[down ? 1 : 0], subnet, { isHaSync: kind === 'peer-link' }))
@@ -806,8 +813,8 @@ export function buildDesignTopology(
       desc: 'Site switch → WAN edge → transport → WAN edge → switch at another site',
       nodeSeq: [id(first('site-switch')), id(first('wan-edge')), external['ext-transport']?.length ? 'ext-wan0' : '', id(first('wan-edge', 2)), id(first('site-switch', 2))] },
     { id: 'ran', icon: '📶', label: 'RAN uplink', color: '#A78BFA', animDur: 2.4,
-      desc: 'Radio → DU → CU → core',
-      nodeSeq: [id(first('oran-ru')), id(first('oran-du')), id(first('oran-cu')), id(first('oran-core'))] },
+      desc: 'Radio → fronthaul switch → DU → midhaul router → CU, then the same routers → UPF',
+      nodeSeq: [id(first('oran-ru')), id(first('oran-fronthaul')), id(first('oran-du')), id(first('oran-midhaul')), id(first('oran-core'))] },
     { id: 'ha', icon: '🔄', label: 'HA failover', color: '#EF4444', animDur: 1.5,
       desc: 'Firewall cluster: active → standby over the HA control link',
       nodeSeq: [id(first('firewall')), id(first('firewall', 1))] },
