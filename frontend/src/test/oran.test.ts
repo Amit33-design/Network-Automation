@@ -29,8 +29,9 @@ describe('G-A10 — Private 5G / O-RAN use case', () => {
     it('builds O-RAN device list at small scale', () => {
       const devices = buildDeviceList({ useCase: 'oran', scale: 'small', siteCode: '5G1' })
       expect(devices.length).toBeGreaterThan(0)
-      // small: 1 CU + 2 DU + 4 RU + 1 FH + 1 MH + 1 core + 1 timing = 11
-      expect(devices.length).toBe(11)
+      // small: 1 CU + 2 DU + 4 RU + 2 FH + 2 MH + 2 core + 1 timing = 14.
+      // Switches, routers and UPFs always come in pairs (AQ20).
+      expect(devices.length).toBe(14)
     })
 
     it('includes all O-RAN sub-layers', () => {
@@ -153,11 +154,12 @@ describe('G-A10 — Private 5G / O-RAN use case', () => {
   })
 
   describe('Fronthaul switch config', () => {
-    const cfg = generateConfig(makeOranDevice('oran-fronthaul', 'N9K-93180YC-FX3', 'Cisco', 0), 0, 'oran')
+    const cfg = generateConfig(makeOranDevice('oran-fronthaul', 'N9K-93180YC-FX3S', 'Cisco', 0), 0, 'oran')
 
-    it('configures PTP transparent-clock', () => {
-      expect(cfg).toContain('ptp mode transparent')
-      expect(cfg).toContain('ptp profile g8275.1')
+    it('is a G.8275.1 boundary clock: the profile has no transparent clock', () => {
+      expect(cfg).not.toContain('ptp mode transparent')
+      expect(cfg).toContain('ptp profile 8275-1')
+      expect(cfg).toContain('feature frequency-synchronization')
     })
 
     it('includes eCPRI Class C7 QoS', () => {
@@ -172,10 +174,10 @@ describe('G-A10 — Private 5G / O-RAN use case', () => {
   })
 
   describe('Midhaul router config', () => {
-    const cfg = generateConfig(makeOranDevice('oran-midhaul', 'ASR 9901', 'Cisco', 0), 0, 'oran')
+    const cfg = generateConfig(makeOranDevice('oran-midhaul', 'NCS 57C1-48Q6', 'Cisco', 0), 0, 'oran')
 
     it('configures PTP boundary-clock', () => {
-      expect(cfg).toContain('ptp clock boundary')
+      expect(cfg).toContain('profile g.8275.1 clock-type T-BC')
     })
 
     it('includes IS-IS + segment routing transport', () => {

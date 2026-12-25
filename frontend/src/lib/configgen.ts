@@ -15,6 +15,10 @@ import type { AppType, BOMDevice, UseCase } from '@/types'
 import { applyPolicies } from '@/lib/policies'
 import { dciConfig, dciPortCount, dciPortMap, dciView, isDciRouter } from '@/lib/dci'
 import { readdress, readdressAll, siteGroups, siteScope } from '@/lib/site-plan'
+import {
+  DU_PER_PAIR, M_PLANE, RU_PER_DU, RU_PER_PAIR, fronthaulPorts, fronthaulUplinks, homeCuIndex, mPlane,
+  midhaulPorts, midhaulUplinks, oranIp, oranPortMap, upfForCu,
+} from '@/lib/oran-plant'
 import { siteLan, sitePortMap, siteSwitchConfig, siteView, type SiteLan } from '@/lib/branch'
 import { firewallEdge, LB_ADDR, PERIMETER_VLANS, perimeterConfig, perimeterPortMap, perimeterView } from '@/lib/perimeter'
 
@@ -890,25 +894,30 @@ function interfaceView(dev: BOMDevice, allDevices: BOMDevice[], useCase: UseCase
   } else if (dev.subLayer === 'site-switch') {
     out.push(...siteView(dev, allDevices))
   } else if (dev.subLayer.startsWith('oran-')) {
-    // AO4: O-RAN elements, from the AD1 allocators their configs use.
-    const ofTier = (l: string) => allDevices.filter(d => d.subLayer === l)
+    // AO4: O-RAN elements, from the allocators their configs use (AQ20).
+    const uplinks = () => midhaulUplinks(dev, allDevices).map(u => ({ name: u.port, ip: `${u.ip}/31`, peer: u.router.hostname, kind: 'fabric' as const }))
     if (dev.subLayer === 'oran-cu') {
-      out.push({ name: 'F1-C', ip: `${ipAdd('10.240.1.0', tierIdx + 1)}/24`, kind: 'loopback' })
-      out.push({ name: 'F1-U', ip: `${ipAdd('10.240.2.0', tierIdx + 1)}/24`, kind: 'fabric' })
+      out.push({ name: 'F1-C', ip: `${oranIp.cuF1c(tierIdx)}/32`, kind: 'loopback' })
+      out.push({ name: 'F1-U', ip: `${oranIp.cuF1u(tierIdx)}/32`, kind: 'fabric' }, ...uplinks())
     } else if (dev.subLayer === 'oran-du') {
       const cu = oranHomeCu(tierIdx, allDevices)
-      out.push({ name: 'F1-C', ip: `${ipAdd('10.241.1.0', tierIdx + 1)}/24`, peer: cu.hostname, kind: 'fabric' })
-      out.push({ name: 'F1-U', ip: `${ipAdd('10.241.2.0', tierIdx + 1)}/24`, peer: cu.hostname, kind: 'fabric' })
-      out.push({ name: `eCPRI (VLAN ${ORAN_FRONTHAUL_VLAN})`, ip: `${ipAdd('10.242.0.0', tierIdx + 1)}/24`, kind: 'handoff' })
+      out.push({ name: 'F1-C', ip: `${oranIp.duF1c(tierIdx)}/32`, peer: cu.hostname, kind: 'fabric' })
+      out.push({ name: 'F1-U', ip: `${oranIp.duF1u(tierIdx)}/32`, peer: cu.hostname, kind: 'fabric' })
+      out.push({ name: `eCPRI (VLAN ${ORAN_FRONTHAUL_VLAN})`, ip: oranIp.duEcpri(tierIdx), kind: 'handoff' }, ...uplinks())
     } else if (dev.subLayer === 'oran-ru') {
-      const dus = ofTier('oran-du')
-      const du = dus.length ? dus[Math.floor(tierIdx / 3) % dus.length].hostname : undefined
-      out.push({ name: `eCPRI (VLAN ${ORAN_FRONTHAUL_VLAN})`, ip: `${ipAdd('10.242.128.0', tierIdx + 1)}/24`, peer: du, kind: 'fabric' })
-      out.push({ name: 'M-plane', ip: `${ipAdd('10.243.0.0', tierIdx + 1)}/24`, kind: 'loopback' })
+      out.push({ name: `eCPRI (VLAN ${ORAN_FRONTHAUL_VLAN})`, ip: oranIp.ruEcpri(tierIdx), peer: oranServingDu(tierIdx, allDevices), kind: 'fabric' })
+      out.push({ name: 'M-plane', ip: `${mPlane(Math.floor(tierIdx / RU_PER_PAIR)).ru(tierIdx % RU_PER_PAIR)}/${M_PLANE.prefix}`, kind: 'loopback' })
     } else if (dev.subLayer === 'oran-fronthaul') {
-      out.push({ name: `Vlan${ORAN_MGMT_VLAN} (mgmt)`, ip: `${ipAdd('10.243.128.0', tierIdx + 1)}/24`, kind: 'loopback' })
+      out.push({ name: `Vlan${ORAN_MGMT_VLAN} (mgmt)`, ip: `${mPlane(Math.floor(tierIdx / 2)).sw(tierIdx % 2)}/${M_PLANE.prefix}`, kind: 'loopback' })
     } else if (dev.subLayer === 'oran-midhaul') {
       out.push({ name: 'Loopback0', ip: `${ipAdd('10.250.1.0', tierIdx + 1)}/32`, kind: 'loopback' })
+      for (const p of midhaulPorts(dev, allDevices)) {
+        out.push(p.use === 'fronthaul'
+          ? { name: `${p.name}.${ORAN_MGMT_VLAN}`, ip: `${p.ip}/${M_PLANE.prefix}`, peer: p.peer.hostname, kind: 'handoff' }
+          : { name: p.name, ip: `${p.ip}/31`, peer: p.peer.hostname, kind: 'fabric' })
+      }
+    } else if (dev.subLayer === 'oran-core') {
+      out.push({ name: 'N3', ip: `${oranIp.upfN3(tierIdx)}/32`, kind: 'loopback' }, ...uplinks())
     }
   } else if (dev.subLayer === 'firewall' || dev.subLayer === 'perimeter-fw') {
     out.push(...perimeterView(dev, allDevices, useCase))
@@ -1013,7 +1022,7 @@ export function firewallMemberPort(fw: BOMDevice, allDevices: BOMDevice[], i: nu
 export interface PortPair {
   a: PortEnd
   b: PortEnd
-  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob' | 'site' | 'dci'
+  kind: 'fabric' | 'firewall' | 'peer-link' | 'campus' | 'core' | 'ap' | 'wlc' | 'host' | 'perimeter' | 'oob' | 'site' | 'dci' | 'oran'
 }
 /**
  * One end of a cabled pair. `unconfigured` marks an end the config engine
@@ -1153,7 +1162,7 @@ function fabricPortMap(allDevices: BOMDevice[], useCase: UseCase | ''): PortPair
       })
     }
   }
-  out.push(...perimeterPortMap(allDevices, useCase), ...sitePortMap(allDevices), ...dciPortMap(allDevices))
+  out.push(...perimeterPortMap(allDevices, useCase), ...sitePortMap(allDevices), ...dciPortMap(allDevices), ...oranPortMap(allDevices))
   return out
 }
 
@@ -1424,9 +1433,9 @@ export const ADDRESS_PLAN: AddressRange[] = [
     useCases: ['wan', 'multicloud', 'aviatrix'] },
   { label: 'SITE GUEST', prefix: '10.104.0.0/14', purpose: 'Guest and IoT segment of each SD-WAN site, one /24 per site',
     useCases: ['wan', 'multicloud', 'aviatrix'] },
-  { label: 'O-RAN F1 / eCPRI',   prefix: '10.240.0.0/14', purpose: 'CU F1-C/F1-U (.240.x), DU F1-C/F1-U (.241.x), RU fronthaul (.242.x), RU + switch mgmt (.243.x) (AD1)',
+  { label: 'O-RAN F1 / eCPRI',   prefix: '10.240.0.0/14', purpose: 'CU F1 and UPF N3 (.240.x), DU F1 (.241.x), eCPRI (.242.x), management plane, one /26 per fronthaul pair (.243.x) (AQ20)',
     useCases: ['oran'] },
-  { label: 'O-RAN MIDHAUL',      prefix: '10.250.1.0/24', purpose: 'Midhaul router-ids (AD1)',
+  { label: 'O-RAN MIDHAUL',      prefix: '10.250.0.0/16', purpose: 'Midhaul router-ids (.1.x) and routed /31s to routers (.16.x), UPFs (.32.x), CUs (.64.x) and DUs (.128.x) (AQ20)',
     useCases: ['oran'] },
   { label: 'MLAG PEERING',       prefix: '10.253.0.0/16', purpose: '/31 per MLAG pair across the peer-link (Z7)' },
   { label: 'VTEP / vPC VIP',     prefix: '10.254.0.0/16', purpose: 'Anycast VTEP source and vPC virtual IP (X7)' },
@@ -8776,20 +8785,45 @@ function oranPci(ruIdx: number): number {
   return ruIdx % NR_PCI_MAX
 }
 
-/** The CU an O-DU homes to, round-robin over the CUs actually in the BOM. */
+/** The CU an O-DU homes to: four consecutive DUs per CU, on the same routers (AQ20). */
 function oranHomeCu(duIdx: number, allDevices: BOMDevice[]): { idx: number; hostname: string } {
   const cus = allDevices.filter(d => d.subLayer === 'oran-cu')
   if (!cus.length) return { idx: 0, hostname: '<CHANGE-ME-cu-hostname>' }
-  const i = duIdx % cus.length
+  const i = homeCuIndex(duIdx) % cus.length
   return { idx: i, hostname: cus[i].hostname }
+}
+
+/** The O-DU serving a radio. Both sit on the same fronthaul pair (AQ20). */
+function oranServingDu(ruIdx: number, allDevices: BOMDevice[]): string | undefined {
+  const dus = allDevices.filter(d => d.subLayer === 'oran-du')
+  return dus.length ? dus[Math.floor(ruIdx / RU_PER_DU) % dus.length].hostname : undefined
+}
+
+/** Cabling and next hops of a DU, CU or UPF, as its host network must carry them. */
+function oranHostPorts(dev: BOMDevice, allDevices: BOMDevice[]): string {
+  const up = midhaulUplinks(dev, allDevices)
+  const fh = dev.subLayer === 'oran-du' ? fronthaulUplinks(dev, allDevices) : []
+  if (!up.length && !fh.length) return ''
+  return `
+# ── Ports ────────────────────────────────────────────────────────────────────
+# portN is the cable plan's numbering: map it to the server's NIC names.
+# Both routes stay active, so losing one router or cable keeps the node up.
+ports:
+${[...fh.map(f => `  - ${f.port}: fronthaul VLAN ${ORAN_FRONTHAUL_VLAN} to ${f.sw.hostname} ${f.swPort}`),
+    ...up.map(u => `  - ${u.port}: ${u.ip}/31 to ${u.router.hostname} ${u.routerPort}`)].join('\n')}
+${up.length ? `routes:
+${up.map(u => `  - 10.240.0.0/15 via ${u.gateway}`).join('\n')}
+` : ''}`
 }
 
 function oranCuConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
   // Tier-scoped (Z5): the id used to come from the global device index.
   const cuIdx = roleIndex(dev, allDevices, idx)
   const cuId = cuIdx + 1
-  const f1cIp = ipAdd('10.240.1.0', cuIdx + 1)
-  const f1uIp = ipAdd('10.240.2.0', cuIdx + 1)
+  const f1cIp = oranIp.cuF1c(cuIdx)
+  const f1uIp = oranIp.cuF1u(cuIdx)
+  const upfs = allDevices.filter(d => d.subLayer === 'oran-core').length
+  const upfIp = upfs ? oranIp.upfN3(upfForCu(cuIdx, upfs)) : '<CHANGE-ME-upf-ip>'
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}
 # Role   : O-RAN Centralized Unit (O-CU-CP + O-CU-UP)
@@ -8804,6 +8838,7 @@ plmn-id mcc <CHANGE-ME-mcc> mnc <CHANGE-ME-mnc>
 tracking-area-code <CHANGE-ME-tac>
 cell-id <CHANGE-ME-nci>
 
+${oranHostPorts(dev, allDevices)}
 # ── F1 Interface (CU ↔ DU) ──────────────────────────────────────────────────
 f1-c:
   local-address ${f1cIp}
@@ -8823,7 +8858,7 @@ ng-c:
   amf-address <CHANGE-ME-amf-ip>
   sctp-port 38412
 ng-u:
-  upf-address <CHANGE-ME-upf-ip>
+  upf-address ${upfIp}
   gtp-u-port 2152
 
 # ── PTP Timing (ITU-T G.8275.1 Telecom Profile) ─────────────────────────────
@@ -8875,10 +8910,10 @@ function oranDuConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [])
   const duIdx = roleIndex(dev, allDevices, idx)
   const duId = duIdx + 1
   const cu = oranHomeCu(duIdx, allDevices)
-  const duF1c = ipAdd('10.241.1.0', duIdx + 1)
-  const duF1u = ipAdd('10.241.2.0', duIdx + 1)
-  const cuF1c = ipAdd('10.240.1.0', cu.idx + 1)
-  const cuF1u = ipAdd('10.240.2.0', cu.idx + 1)
+  const duF1c = oranIp.duF1c(duIdx)
+  const duF1u = oranIp.duF1u(duIdx)
+  const cuF1c = oranIp.cuF1c(cu.idx)
+  const cuF1u = oranIp.cuF1u(cu.idx)
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}
 # Role   : O-RAN Distributed Unit (O-DU)
@@ -8891,6 +8926,7 @@ hostname ${dev.hostname}
 gnb-du-id ${duId}
 plmn-id mcc <CHANGE-ME-mcc> mnc <CHANGE-ME-mnc>
 
+${oranHostPorts(dev, allDevices)}
 # ── F1 Interface (DU → CU) ──────────────────────────────────────────────────
 f1-c:
   local-address ${duF1c}
@@ -8905,7 +8941,7 @@ f1-u:
 ecpri:
   transport ethernet
   vlan-id ${ORAN_FRONTHAUL_VLAN}
-  local-address ${ipAdd('10.242.0.0', duIdx + 1)}
+  local-address ${oranIp.duEcpri(duIdx)}
   message-type iq-data
   # O-RAN 7.2x lower-layer split: RU handles RF + low-PHY (FFT/beamforming),
   # DU handles high-PHY + MAC + RLC
@@ -8925,8 +8961,8 @@ ptp:
   sync-interval -4
   delay-request-interval -4
   grandmaster <CHANGE-ME-ptp-gm-ip>
-  # DU is the timing reference for connected O-RUs
-  # Stratum: GM → switch (TC) → DU → RU
+  # DUs and radios both take time from the fronthaul switch (O-RAN LLS-C3):
+  # grandmaster → switch (boundary clock) → DU and O-RU
 
 # ── Cell Configuration ──────────────────────────────────────────────────────
 nr-cell:
@@ -8977,12 +9013,10 @@ function oranRuConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [])
 # This PCI repeats every ${NR_PCI_MAX} radios. Confirm the reusing cells are far
 # enough apart that neither appears in the other's neighbour list.`
     : ''
-  const ruIp = ipAdd('10.242.128.0', ruIdx + 1)
-  const mgmtIp = ipAdd('10.243.0.0', ruIdx + 1)
-  // Each radio homes to a DU; sectors are grouped three to a DU, which is the
-  // ratio buildDeviceList sizes the DU tier with.
-  const dus = allDevices.filter(d => d.subLayer === 'oran-du')
-  const duHost = dus.length ? dus[Math.floor(ruIdx / 3) % dus.length].hostname : '<CHANGE-ME-du-hostname>'
+  const ruIp = oranIp.ruEcpri(ruIdx)
+  const mp = mPlane(Math.floor(ruIdx / RU_PER_PAIR))
+  const links = fronthaulUplinks(dev, allDevices)
+  const duHost = oranServingDu(ruIdx, allDevices) ?? '<CHANGE-ME-du-hostname>'
   return `# ═══════════════════════════════════════════════════════════════
 # Device : ${dev.hostname}
 # Role   : O-RAN Radio Unit (O-RU)
@@ -9001,6 +9035,11 @@ pci ${pci}
 cell-id <CHANGE-ME-nci-prefix>${String(ruId).padStart(3, '0')}
 served-by ${duHost}
 
+${links.length ? `
+# ── Ports (one to each fronthaul switch) ─────────────────────────────────────
+ports:
+${links.map(l => `  - ${l.port}: to ${l.sw.hostname} ${l.swPort}`).join('\n')}
+` : ''}
 # ── eCPRI Fronthaul (RU → DU — O-RAN 7.2x split) ───────────────────────────
 ecpri:
   transport ethernet
@@ -9013,7 +9052,7 @@ ecpri:
     type block-floating-point
     bit-width 9
 
-# ── PTP Timing (G.8275.1 — slave to DU/switch) ──────────────────────────────
+# ── PTP Timing (G.8275.1, slave to the switch) ──────────────────────────────
 ptp:
   profile g8275.1
   domain ${ORAN_PTP_DOMAIN}
@@ -9021,7 +9060,7 @@ ptp:
   transport ethernet
   sync-interval -4
   delay-request-interval -4
-  # RU syncs to DU via fronthaul switch PTP transparent-clock path
+  # Time comes from the fronthaul switch, which is a boundary clock
 
 # ── Radio Configuration ─────────────────────────────────────────────────────
 radio:
@@ -9041,8 +9080,8 @@ radio:
 
 # ── Management ───────────────────────────────────────────────────────────────
 management:
-  ip-address ${mgmtIp}/24
-  gateway <CHANGE-ME-mgmt-gw>
+  ip-address ${mp.ru(ruIdx % RU_PER_PAIR)}/${M_PLANE.prefix}
+  gateway ${mp.vip}
   o1-interface:
     ves-collector <CHANGE-ME-ves-collector-ip>:8443
   # O-RAN WG4 M-plane: NETCONF over SSHv2; accounts via o-ran-usermgmt (NACM)
@@ -9057,9 +9096,17 @@ management:
 
 function oranFronthaulConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = []): string {
   const fhIdx = roleIndex(dev, allDevices, idx)
+  const pair = Math.floor(fhIdx / 2), member = fhIdx % 2
+  const mp = mPlane(pair)
+  const ports = fronthaulPorts(dev, allDevices)
+  const TRUNK = `${ORAN_FRONTHAUL_VLAN},${ORAN_PTP_VLAN},${ORAN_MGMT_VLAN}`
+  const lastDu = RU_PER_PAIR + DU_PER_PAIR
+  const mate = ports.find(p => p.use === 'peer')?.peer
+  const uplink = ports.find(p => p.use === 'uplink')
+  const gm = ports.find(p => p.use === 'timing')
   return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
-! Role   : O-RAN Fronthaul Switch (PTP Transparent-Clock)
+! Role   : O-RAN Fronthaul Switch (PTP Boundary Clock)
 ! Model  : ${dev.model}
 ! Generated by NetDesign AI — replace <CHANGE-ME-*> before deploying.
 ! ═══════════════════════════════════════════════════════════════
@@ -9068,6 +9115,8 @@ hostname ${dev.hostname}
 !
 feature lldp
 feature ptp
+feature frequency-synchronization
+feature lacp
 ! Required before NX-OS accepts the management SVI below.
 feature interface-vlan
 !
@@ -9087,21 +9136,17 @@ ntp server <CHANGE-ME-ntp-primary> prefer
 ntp server <CHANGE-ME-ntp-secondary>
 ntp source-interface Vlan${ORAN_MGMT_VLAN}
 !
-! ── PTP — IEEE 1588 Transparent Clock (G.8275.1 telecom profile) ────────────
-! Fronthaul switches MUST be transparent-clocks to preserve timing accuracy
-! from PTP GM → DU → RU chain. Boundary-clock mode introduces unacceptable
-! jitter for eCPRI Class C7 (±65ns requirement).
-ptp mode transparent
-ptp profile g8275.1
+! ── PTP: G.8275.1 telecom boundary clock ─────────────────────────────────────
+! G.8275.1 needs a boundary clock at every hop. This switch supports only that
+! role for the profile, and transparent clocks are not part of the profile.
+! PTP runs untagged on the physical ports, together with SyncE.
+frequency synchronization quality itu-t option 1
+ptp profile 8275-1
 ptp domain ${ORAN_PTP_DOMAIN}
-ptp vlan ${ORAN_FRONTHAUL_VLAN}
 !
 ! ── eCPRI Fronthaul VLANs ────────────────────────────────────────────────────
-! Fronthaul is ONE broadcast domain across the site: every fronthaul switch,
-! every O-RU and every O-DU must agree on this VLAN. It used to be derived
-! from the switch's global device index, so the two switches at a site came
-! out as VLAN 134 and 135 and a radio homed to one could not reach a DU
-! behind the other.
+! Both switches of the pair, its radios and its DUs share this VLAN. Another
+! pair reuses the number, but the two never join at Layer 2.
 vlan ${ORAN_FRONTHAUL_VLAN}
   name ECPRI-FRONTHAUL
 !
@@ -9111,26 +9156,63 @@ vlan ${ORAN_PTP_VLAN}
 vlan ${ORAN_MGMT_VLAN}
   name MGMT-OOB
 !
-! ── Downlink interfaces (to O-RUs) ──────────────────────────────────────────
-interface range Ethernet1/1-48
-  description O-RU-DOWNLINK
+! ── Downlinks: O-RUs on 1-${RU_PER_PAIR}, O-DUs on ${RU_PER_PAIR + 1}-${lastDu} ─────────────────────────────
+interface Ethernet1/1-${lastDu}
+  switchport
   switchport mode trunk
-  switchport trunk allowed vlan ${ORAN_FRONTHAUL_VLAN},${ORAN_PTP_VLAN},${ORAN_MGMT_VLAN}
+  switchport trunk allowed vlan ${TRUNK}
   spanning-tree port type edge trunk
   priority-flow-control mode on
   mtu 9216
   lldp transmit
   lldp receive
+  ptp
+  frequency synchronization
   no shutdown
 !
-! ── Uplink interfaces (to DU / midhaul) ─────────────────────────────────────
-interface range Ethernet1/49-54
-  description UPLINK-TO-DU-MIDHAUL
-  switchport mode trunk
-  switchport trunk allowed vlan ${ORAN_FRONTHAUL_VLAN},${ORAN_PTP_VLAN},${ORAN_MGMT_VLAN}
-  mtu 9216
-  priority-flow-control mode on
+${ports.filter(p => p.use === 'ru' || p.use === 'du').map(p => `interface ${p.name}
+  description ${p.peer.hostname} ${p.peerPort}`).join('\n')}
+!
+! ── PTP grandmaster ──────────────────────────────────────────────────────────
+interface Ethernet1/45
+  description ${gm ? `${gm.peer.hostname} ${gm.peerPort}` : 'PTP-GRANDMASTER'}
+  switchport
+  switchport access vlan ${ORAN_PTP_VLAN}
+  speed 1000
+  ptp
+  frequency synchronization
   no shutdown
+!
+! ── Uplink: management-plane gateway on the midhaul router ───────────────────
+! DUs reach the CUs over their own routed ports, so only VLAN ${ORAN_MGMT_VLAN} goes up.
+interface Ethernet1/46
+  description ${uplink ? `${uplink.peer.hostname} ${uplink.peerPort}` : 'MIDHAUL-ROUTER'}
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan ${ORAN_MGMT_VLAN}
+  mtu 9216
+  ptp
+  frequency synchronization
+  no shutdown
+!
+! ── Trunk to the other switch of the pair ────────────────────────────────────
+interface port-channel1
+  description TRUNK-TO-${mate?.hostname ?? 'PAIR-SWITCH'}
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan ${TRUNK}
+  spanning-tree port type network
+  mtu 9216
+interface Ethernet1/49-50
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan ${TRUNK}
+  mtu 9216
+  channel-group 1 mode active
+  no shutdown
+!
+interface Ethernet1/47-48, Ethernet1/51-54
+  shutdown
 !
 ! ── QoS — eCPRI Class C7 (low-latency scheduling) ──────────────────────────
 class-map type qos match-any CM-ECPRI
@@ -9156,10 +9238,10 @@ policy-map type queuing PM-FRONTHAUL-QUEUING
 !
 ! ── Management ───────────────────────────────────────────────────────────────
 interface Vlan${ORAN_MGMT_VLAN}
-  ip address ${ipAdd('10.243.128.0', fhIdx + 1)}/24
+  ip address ${mp.sw(member)}/${M_PLANE.prefix}
   no shutdown
 !
-ip route 0.0.0.0/0 <CHANGE-ME-mgmt-gw>
+ip route 0.0.0.0/0 ${mp.vip}
 !
 logging server <CHANGE-ME-syslog-ip>
 logging source-interface Vlan${ORAN_MGMT_VLAN}
@@ -9180,6 +9262,41 @@ function oranMidhaulConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
   const mhIdx = roleIndex(dev, allDevices, idx)
   const routerId = ipAdd('10.250.1.0', mhIdx + 1)
   const isisNet = `49.0001.0102.5001.${String(mhIdx + 1).padStart(4, '0')}.00`
+  const ports = midhaulPorts(dev, allDevices)
+  const PTP_DOWN = ` ptp
+  profile TBC-DOWN
+ !
+ frequency synchronization
+ !`
+  const ifaces = ports.map(p => p.use === 'fronthaul' ? `interface ${p.name}
+ description ${p.peer.hostname} ${p.peerPort}
+ mtu 9216
+ ptp
+  profile TBC-ANY
+ !
+ frequency synchronization
+  selection input
+ !
+ no shutdown
+!
+interface ${p.name}.${ORAN_MGMT_VLAN}
+ description MANAGEMENT-PLANE-GATEWAY
+ encapsulation dot1q ${ORAN_MGMT_VLAN}
+ ipv4 address ${p.ip} ${M_PLANE.mask}
+!` : `interface ${p.name}
+ description ${p.peer.hostname} ${p.peerPort}
+ mtu 9216
+ ipv4 address ${p.ip} 255.255.255.254
+${p.use === 'router' ? ` ptp
+  profile TBC-ANY
+ !
+ frequency synchronization
+  selection input
+ !` : PTP_DOWN}
+ no shutdown
+!`).join('\n')
+  const statics = ports.flatMap(p => (p.hosts ?? []).map(h => `  ${h}/32 ${p.name} ${p.peerIp}`))
+  const gws = ports.filter(p => p.gateway)
   return `! ═══════════════════════════════════════════════════════════════
 ! Device : ${dev.hostname}
 ! Role   : O-RAN Midhaul/Backhaul Router (PTP Boundary-Clock)
@@ -9189,66 +9306,88 @@ function oranMidhaulConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] 
 
 hostname ${dev.hostname}
 !
-! ── PTP — IEEE 1588 Boundary Clock (G.8275.1) ────────────────────────────────
-! Midhaul routers operate as boundary-clocks, regenerating PTP timing for
-! each segment. SyncE provides physical-layer frequency reference.
-ptp clock boundary domain ${ORAN_PTP_DOMAIN}
-  clock-port GM-UPSTREAM master
-    transport ethernet multicast
-    announce interval -3
-    sync interval -4
-    delay-req interval -4
-  clock-port DU-DOWNSTREAM slave
-    transport ethernet multicast
-    announce interval -3
-    sync interval -4
-    delay-req interval -4
+! ── PTP: G.8275.1 telecom boundary clock, with SyncE ─────────────────────────
+! Time arrives from the fronthaul switches, which hold the grandmasters, and
+! from the other routers. Ports toward servers only send time.
+ptp
+ clock
+  domain ${ORAN_PTP_DOMAIN}
+  profile g.8275.1 clock-type T-BC
+ !
+ profile TBC-ANY
+  transport ethernet
+  port state any
+  sync frequency 16
+  announce frequency 8
+  delay-request frequency 16
+ !
+ profile TBC-DOWN
+  transport ethernet
+  port state master-only
+  sync frequency 16
+  announce frequency 8
+  delay-request frequency 16
+ !
 !
 frequency synchronization
-  quality itu-t option 1
-  clock-interface timing-mode system
+ quality itu-t option 1
 !
-interface GigabitEthernet0/0/0/0
-  description UPSTREAM-TO-CORE
-  ipv4 address <CHANGE-ME-upstream-ip>/30
-  frequency synchronization
-    selection input
-    priority 1
-    wait-to-restore 5
-  ptp
-    profile slave g.8275.1
-  no shutdown
-!
-! ── IS-IS + Segment Routing (transport underlay) ─────────────────────────────
-router isis XHAUL
-  is-type level-2-only
-  net ${isisNet}
-  address-family ipv4 unicast
-    metric-style wide
-    segment-routing mpls sr-prefer
-  interface Loopback0
-    address-family ipv4 unicast
-      prefix-sid index ${mhIdx + 100}
+vrf MGMT
+ address-family ipv4 unicast
 !
 interface Loopback0
-  ipv4 address ${routerId}/32
-  no shutdown
+ ipv4 address ${routerId} 255.255.255.255
 !
-! ── F1 / midhaul interfaces ──────────────────────────────────────────────────
-interface GigabitEthernet0/0/0/1
-  description MIDHAUL-TO-DU-CU
-  ipv4 address <CHANGE-ME-midhaul-ip>/30
-  frequency synchronization
-    selection input
-    priority 2
-  ptp
-    profile master g.8275.1
-  no shutdown
+! ── Ports ────────────────────────────────────────────────────────────────────
+${ifaces}
 !
-interface GigabitEthernet0/0/0/2
-  description BACKHAUL-TO-5GC
-  ipv4 address <CHANGE-ME-backhaul-ip>/30
-  no shutdown
+! ── Management-plane gateway of the fronthaul pairs ──────────────────────────
+! The two routers of a block share it, and the trunk between the two switches
+! carries VLAN ${ORAN_MGMT_VLAN} between them.
+${gws.length ? `router vrrp
+${gws.map(p => ` interface ${p.name}.${ORAN_MGMT_VLAN}
+  address-family ipv4
+   vrrp ${ORAN_MGMT_VLAN % 256}
+    priority ${p.gateway!.member ? 100 : 110}
+    address ${p.gateway!.vip}
+   !
+  !
+ !`).join('\n')}
+!` : '!'}
+! ── IS-IS + Segment Routing (transport underlay) ─────────────────────────────
+router isis XHAUL
+ is-type level-2-only
+ net ${isisNet}
+ address-family ipv4 unicast
+  metric-style wide
+  segment-routing mpls sr-prefer
+  redistribute static
+  redistribute connected
+ !
+ interface Loopback0
+  passive
+  address-family ipv4 unicast
+   prefix-sid index ${mhIdx + 100}
+  !
+ !
+${ports.filter(p => p.use === 'router').map(p => ` interface ${p.name}
+  point-to-point
+  address-family ipv4 unicast
+   metric 10
+  !
+ !`).join('\n')}
+!
+! ── F1 and N3 addresses of the attached servers ──────────────────────────────
+! A route is withdrawn when its port goes down; the other router keeps serving.
+router static
+ address-family ipv4 unicast
+${statics.join('\n') || '  ! no servers attached'}
+ !
+ vrf MGMT
+  address-family ipv4 unicast
+   0.0.0.0/0 <CHANGE-ME-mgmt-gw>
+  !
+ !
 !
 ! ── QoS — differentiated transport for CU/DU/RU traffic ────────────────────
 class-map match-any CM-F1-CONTROL
@@ -9271,22 +9410,22 @@ policy-map PM-XHAUL
 !
 ! ── Management ───────────────────────────────────────────────────────────────
 interface MgmtEth0/RP0/CPU0/0
-  ipv4 address <CHANGE-ME-mgmt-ip>/24
-  no shutdown
-!
-router static
-  address-family ipv4 unicast
-    0.0.0.0/0 <CHANGE-ME-mgmt-gw>
+ vrf MGMT
+ ipv4 address <CHANGE-ME-mgmt-ip>/24
+ no shutdown
 !
 ssh server v2
-logging <CHANGE-ME-syslog-ip>
-ntp server <CHANGE-ME-ntp-primary>
+ssh server vrf MGMT
+logging <CHANGE-ME-syslog-ip> vrf MGMT
+ntp
+ server vrf MGMT <CHANGE-ME-ntp-primary>
 !
 tacacs-server host <CHANGE-ME-tacacs-primary-ip> port 49
  key <CHANGE-ME-tacacs-key>
 !
 aaa group server tacacs+ TACACS-GROUP
  server <CHANGE-ME-tacacs-primary-ip>
+ vrf MGMT
 !
 aaa authentication login default group TACACS-GROUP local
 aaa authorization exec default group TACACS-GROUP local
@@ -9300,6 +9439,7 @@ telemetry model-driven
     sensor-group-id XHAUL-HEALTH sample-interval 10000
     destination-id COLLECTOR
   destination-group COLLECTOR
+    vrf MGMT
     address-family ipv4 <CHANGE-ME-telemetry-collector-ip> port 57500
       encoding self-describing-gpb
       protocol grpc
@@ -9320,9 +9460,10 @@ function oranCoreConfig(dev: BOMDevice, idx: number, allDevices: BOMDevice[] = [
 hostname ${dev.hostname}
 upf-id ${idx + 1}
 
+${oranHostPorts(dev, allDevices)}
 # ── N3 Interface (gNB → UPF — user-plane GTP-U tunnel) ──────────────────────
 n3:
-  local-address <CHANGE-ME-n3-ip>
+  local-address ${oranIp.upfN3(idx)}
   gtp-u-port 2152
   mtu 9000
   # Receives GTP-U encapsulated user data from CU-UP
@@ -9423,26 +9564,14 @@ ptp:
 
 # ── Output Ports ─────────────────────────────────────────────────────────────
 ports:
-  - id 1
-    description TO-FRONTHAUL-SWITCH
+${[1, 2].map(n => {
+    const l = fronthaulUplinks(dev, allDevices)[n - 1]
+    return `  - id ${n}
+    description ${l ? `${l.sw.hostname} ${l.swPort}` : 'TO-FRONTHAUL-SWITCH'}
     mode master
     profile g8275.1
-    transport ethernet
-  - id 2
-    description TO-MIDHAUL-ROUTER
-    mode master
-    profile g8275.1
-    transport ethernet
-  - id 3
-    description TO-CU-SERVER
-    mode master
-    profile g8275.1
-    transport ethernet
-  - id 4
-    description TO-DU-SERVER
-    mode master
-    profile g8275.1
-    transport ethernet
+    transport ethernet`
+  }).join('\n')}
 
 # ── SyncE (physical layer frequency) ────────────────────────────────────────
 synce:

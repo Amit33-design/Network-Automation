@@ -2,6 +2,7 @@ import { useState, useMemo } from 'react'
 import type { AppType, BOMDevice, UseCase } from '@/types'
 import { siteGroups } from '@/lib/site-plan'
 import { SiteSelect } from '@/components/ui/SiteSelect'
+import { oranPortMap } from '@/lib/oran-plant'
 import { SITE_VLANS, siteLan, sitePortMap } from '@/lib/branch'
 import { dmzSwitchPorts, internetEdgePorts, oobPort, oobSwitchPorts, OOB_VLAN, PERIMETER_VLANS } from '@/lib/perimeter'
 import { generateAllConfigs, fabricInterfaceView, borderLeaves, TENANT_OVERLAY, CAMPUS_VLANS, campusBlockOf, campusUplinkPeers, campusCoreLinks, handoffPeers, wlcLinks, accessApPorts, wirelessControl, WLAN_VLANS, ORAN_FRONTHAUL_VLAN, ORAN_PTP_DOMAIN } from '@/lib/configgen'
@@ -489,11 +490,13 @@ function buildTieredLLD(
   for (const [host, ifs] of view) for (const x of ifs) {
     if (!x.peer || !shownHosts.has(x.peer)) continue
     const back = view.get(x.peer)?.find(y => y.peer === host)
-    const proto = x.ip.startsWith('access VLAN') ? x.ip.slice(7) : x.kind === 'handoff' ? 'Routed handoff' : /F1/.test(x.name) ? 'F1 (SCTP / GTP-U)' : /eCPRI/.test(x.name) ? 'eCPRI 7.2x' : 'eBGP underlay'
+    const proto = x.ip.startsWith('access VLAN') ? x.ip.slice(7) : x.kind === 'handoff' ? 'Routed handoff' : /F1/.test(x.name) ? 'F1 (SCTP / GTP-U)' : /eCPRI/.test(x.name) ? 'eCPRI 7.2x' : /^10\.250\./.test(x.ip) ? 'Routed /31' : 'eBGP underlay'
     const cable = back ? undefined : siteCables.find(p => p.b.device === host && p.b.iface === x.name)
     add(x.peer, host, back?.name ?? cable?.a.iface ?? '—', x.name, proto, { subnet: x.ip })
     peered.add([host, x.peer].sort().join('|'))
   }
+  // O-RAN cables come straight from the port plan (AQ20).
+  for (const p of oranPortMap(devices)) add(p.a.device, p.b.device, p.a.iface, p.b.iface, p.kind === 'peer-link' ? 'LACP trunk' : 'Cable')
   const site = shownRows.find(x => x.r.subLayer === 'site-switch')?.devs ?? []
   for (let i = 0; i + 1 < site.length; i += 2) add(site[i].hostname, site[i + 1].hostname, '47-48', '47-48', 'LACP trunk', { isDashed: true })
   // 2. Tier pairs the BOM cables, where no config peer already drew them.
@@ -570,12 +573,12 @@ function buildAviatrixLLD(devices: BOMDevice[], sc: string): LLDTopo {
 function buildORANLLD(devices: BOMDevice[], sc: string): LLDTopo {
   return buildTieredLLD(devices, sc, 'oran', [
     row('oran-core', 'oran-core', '5G CORE', 'UPF · N3 / N6 / N9', 'purple', 2),
-    row('oran-midhaul', 'oran-midhaul', 'MIDHAUL', 'IS-IS + SR · PTP boundary clock', 'amber', 2),
     row('oran-cu', 'oran-cu', 'O-CU', 'F1-C / F1-U toward the DUs', 'blue', 2),
-    row('oran-timing', 'oran-timing', 'TIMING', `PTP grandmaster · G.8275.1 domain ${ORAN_PTP_DOMAIN}`, 'red', 2),
-    row('oran-fronthaul', 'oran-fronthaul', 'FRONTHAUL SW', `eCPRI VLAN ${ORAN_FRONTHAUL_VLAN} · PTP transparent clock`, 'green', 2),
-    row('oran-du', 'oran-du', 'O-DU', 'Split 7.2x · homed round-robin to a CU', 'teal', 2),
+    row('oran-midhaul', 'oran-midhaul', 'MIDHAUL', 'IS-IS + SR · PTP boundary clock', 'amber', 2),
+    row('oran-du', 'oran-du', 'O-DU', 'Split 7.2x · four DUs per CU', 'teal', 2),
+    row('oran-fronthaul', 'oran-fronthaul', 'FRONTHAUL SW', `eCPRI VLAN ${ORAN_FRONTHAUL_VLAN} · PTP boundary clock`, 'green', 2),
     row('oran-ru', 'oran-ru', 'O-RU', 'Three radios per DU · eCPRI + M-plane', 'red', 6),
+    row('oran-timing', 'oran-timing', 'TIMING', `PTP grandmaster · G.8275.1 domain ${ORAN_PTP_DOMAIN}`, 'red', 2),
   ], { title: 'O-RAN / PRIVATE 5G LLD' })
 }
 

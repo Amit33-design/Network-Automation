@@ -202,6 +202,7 @@ function assertUniversalInvariants(j: Journey, p: ReturnType<typeof runPipeline>
   const UPLINK_SIDE: Record<string, string[]> = {
     leaf: ['spine'], access: ['distribution'], distribution: ['core'],
     'wan-edge': ['spine', 'distribution'],
+    'oran-midhaul': ['oran-core'],
   }
   for (const c of p.cabling) {
     if (c.fromLayer === c.toLayer) continue           // HA peer-link, both ends identical
@@ -473,6 +474,12 @@ function assertDcimExportInvariants(j: Journey, p: ReturnType<typeof runPipeline
  */
 function assertOranFabricInvariants(j: Journey, p: ReturnType<typeof runPipeline>) {
   if (j.useCase !== 'oran') return
+  // AQ20, permanent: every tier has at least as many ports as it terminates cables.
+  for (const l of new Set(p.devices.map(d => d.subLayer))) {
+    const have = p.devices.filter(d => d.subLayer === l).reduce((n, d) => n + d.ports + (d.uplinkSpeed || l === 'oran-fronthaul' ? d.uplinks ?? 0 : 0), 0)
+    const need = p.cabling.reduce((n, c) => n + c.quantity * ((c.fromLayer === l ? 1 : 0) + (c.toLayer === l ? 1 : 0)), 0)
+    expect(need, `oran/${j.totalEndpoints}ep: ${l} has ${have} ports for ${need} cables`).toBeLessThanOrEqual(have)
+  }
   const ctx = `oran/${j.scale}/${j.totalEndpoints}ep`
   const cfg = (d: { id: string }) => p.configs[d.id] ?? ''
   const of = (role: string) => p.devices.filter(d => d.subLayer === role)

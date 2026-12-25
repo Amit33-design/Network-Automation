@@ -1027,7 +1027,7 @@ describe('Every physical tier is cabled (group AA1)', () => {
     // every RU is dual-homed to the cell-site switch pair
     expect(fh!.quantity).toBe(rus * 2)
     // …and the whole cascade is present, not just the fronthaul
-    for (const [from, to] of [['oran-fronthaul', 'oran-du'], ['oran-du', 'oran-midhaul'], ['oran-midhaul', 'oran-cu'], ['oran-cu', 'oran-core']]) {
+    for (const [from, to] of [['oran-fronthaul', 'oran-du'], ['oran-du', 'oran-midhaul'], ['oran-midhaul', 'oran-cu'], ['oran-midhaul', 'oran-core']]) {
       expect(cabling.find(c => c.fromLayer === from && c.toLayer === to), `${from}->${to} missing`).toBeTruthy()
     }
     // O-RAN link keys are not wizard-exposed — they must still get a distance
