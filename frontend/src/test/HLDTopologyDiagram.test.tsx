@@ -297,6 +297,8 @@ describe('HLD annotations', () => {
     for (const [uc, want] of [['dc', true], ['multisite', true], ['campus', false], ['gpu', false], ['wan', false]] as const) {
       cleanup()
       const { container } = render_('Cisco', uc)
+      // The overview shows only border leaves; one site shows them among the rest (AQ18).
+      if (uc === 'multisite') fireEvent.change(container.querySelector('select')!, { target: { value: '0' } })
       expect(texts(container).includes('BORDER LEAF'), uc).toBe(want)
     }
   })

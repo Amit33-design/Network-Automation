@@ -3296,7 +3296,7 @@ export function Step6Deploy() {
                         siteCode: st.siteCode,
                         useCase: st.useCase,
                         bomIssues: validateBOM(storeDevices, {
-                          useCase: st.useCase, totalEndpoints: st.totalEndpoints,
+                          useCase: st.useCase, totalEndpoints: st.totalEndpoints, numSites: st.numSites,
                           bandwidthPerServer: st.bandwidthPerServer,
                           oversubscription: st.oversubscription,
                         }),

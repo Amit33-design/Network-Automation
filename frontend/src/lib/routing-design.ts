@@ -1,3 +1,4 @@
+import { siteGroups } from '@/lib/site-plan'
 import type { BOMDevice } from '@/types'
 import { stripComments } from '@/lib/config-text'
 import { fabricInterfaceView, isBorderLeaf, isIosXrPlatform } from '@/lib/configgen'
@@ -30,7 +31,7 @@ export function bgpSessions(config: string): BgpSession[] {
 
   // Junos, SR Linux, EXOS, one-line IOS / EOS / AOS-CX
   for (const m of c.matchAll(new RegExp(`set protocols bgp group (\\S+) neighbor ${IP}(?: peer-as (\\d+))?`, 'g'))) add(m[2], m[3] ?? groupAs[m[1]])
-  for (const m of c.matchAll(new RegExp(`neighbor ${IP} \\{\\s+peer-as (\\d+)`, 'g'))) add(m[1], m[2])
+  for (const m of c.matchAll(new RegExp(`neighbor ${IP} \\{\\s+(?:description "[^"]*"\\s+)?peer-as (\\d+)`, 'g'))) add(m[1], m[2])
   for (const m of c.matchAll(new RegExp(`create bgp neighbor ${IP} remote-AS-number (\\d+)`, 'g'))) add(m[1], m[2])
   for (const m of c.matchAll(new RegExp(`neighbor ${IP} remote-as (\\d+)`, 'g'))) add(m[1], m[2])
   for (const m of c.matchAll(new RegExp(`neighbor ${IP} peer group (\\S+)`, 'g'))) add(m[1], groupAs[m[2]])
@@ -47,7 +48,7 @@ export function ownAddresses(config: string): Set<string> {
   return new Set([...stripComments(config).matchAll(/(?:ip(?:v4)? address|ipaddress|address)\s+(\d+\.\d+\.\d+\.\d+)/g)].map(m => m[1]))
 }
 
-const LAYER: Record<string, string> = { spine: 'Spine', leaf: 'Leaf', distribution: 'Distribution', access: 'Access', core: 'Core', wlc: 'Wireless controller', firewall: 'Firewall', 'internet-edge': 'Internet edge', 'perimeter-fw': 'Perimeter firewall' }
+const LAYER: Record<string, string> = { spine: 'Spine', leaf: 'Leaf', distribution: 'Distribution', access: 'Access', core: 'Core', wlc: 'Wireless controller', firewall: 'Firewall', 'internet-edge': 'Internet edge', 'perimeter-fw': 'Perimeter firewall', 'wan-edge': 'WAN edge' }
 const list = (xs: string[], cap: number) => xs.slice(0, cap).join(', ') + (xs.length > cap ? ` +${xs.length - cap} more` : '')
 
 function addressFamilies(cfg: string): string {
@@ -158,7 +159,8 @@ export interface RoutePropRow { device: string; prefix: string; nextHop: string;
 
 /** Follow one leaf loopback through the fabric, on the links the configs build. */
 export function routePropagation(devices: BOMDevice[], useCase: UseCase | '', configs: Record<string, string>): RoutePropRow[] {
-  const leaves = devices.filter(d => d.subLayer === 'leaf')
+  // One fabric: other sites hold the aggregate, not this loopback (AQ18).
+  const leaves = siteGroups(devices)[0]?.filter(d => d.subLayer === 'leaf') ?? []
   const [origin, ...others] = leaves
   if (!origin) return []
   const cfgs = codeOnlyConfigs(configs)

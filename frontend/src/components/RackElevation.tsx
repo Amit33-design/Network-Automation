@@ -1,3 +1,4 @@
+import { siteGroups } from '@/lib/site-plan'
 import { useMemo } from 'react'
 import { alphaLabel, devicePowerW, deviceRackUnits, rackUnitsAssumed } from '@/lib/bom'
 import type { BOMDevice, CableLink, UseCase } from '@/types'
@@ -150,6 +151,11 @@ function devicePower(d: BOMDevice): number {
 // ── Rack layout computation ──────────────────────────────────────────────────
 
 export function computeRackLayout(devices: BOMDevice[], opts: RackLayoutOpts = {}): RackAssignment[] {
+  // A rack stands in one building (AQ18): devices of two sites used to share racks.
+  const sites = siteGroups(devices)
+  if (sites.length > 1) {
+    return sites.flatMap(g => computeRackLayout(g, opts).map(r => ({ ...r, rackId: `S${g[0].site! + 1}-${r.rackId}`, label: `S${g[0].site! + 1} ${r.label}` })))
+  }
   const hasCompute = devices.some(d => d.subLayer === 'gpu-compute')
   return hasCompute ? computeToRLayout(devices, opts) : computeDenseLayout(devices, opts)
 }
